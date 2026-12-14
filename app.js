@@ -589,12 +589,12 @@ function telHref(p) { return String(p || '').replace(/[^\d+]/g, ''); }
 function haptic() { try { navigator.vibrate && navigator.vibrate(8); } catch (e) { /* iOS: pas de vibration */ } }
 
 let toastTimer;
-function toast(msg) {
+function toast(msg, ms = 2200) {
   const el = document.getElementById('toast');
   el.textContent = msg;
   el.classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+  toastTimer = setTimeout(() => el.classList.remove('show'), ms);
 }
 
 const ICON = {
@@ -618,6 +618,7 @@ const ICON = {
   unlock: '<svg viewBox="0 0 24 24"><rect x="4.5" y="10.5" width="15" height="10.5" rx="2.5"/><path d="M8 10.5V7.5a4 4 0 0 1 7.6-1.7"/></svg>',
   key: '<svg viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M16 7l2.5 2.5M14 9l2 2"/></svg>',
   backspace: '<svg viewBox="0 0 24 24"><path d="M21 5H9l-6 7 6 7h12a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1z"/><path d="M17 9l-6 6M11 9l6 6"/></svg>',
+  doc: '<svg viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h6"/></svg>',
 };
 
 /* ---------------- Rendering: tabs ---------------- */
@@ -1221,6 +1222,7 @@ function detailHTML(r) {
 
     ${r.notes ? `<div class="group-title">Notes</div><div class="group"><div class="notes">${esc(r.notes)}</div></div>` : ''}
 
+    <button class="btn secondary" data-contract="${esc(r.id)}">${ICON.doc} Copier pour le contrat (Mac)</button>
     <button class="btn secondary" data-ics="${esc(r.id)}">${ICON.cal} Ajouter à mon calendrier</button>
     <button class="btn danger" data-delete="${esc(r.id)}">${ICON.trash} Supprimer (remettre libre)</button>
   `;
@@ -1630,6 +1632,27 @@ function exportIcs(id) {
   shareOrDownload(`${wed ? 'mariage' : 'photobooth'}-${r.start}.ics`, ics, 'text/calendar');
 }
 
+// Copie la réservation dans le presse-papiers : grâce au presse-papiers
+// universel d'Apple, un ⌘V dans l'app « Contrat photobooth » du Mac
+// remplit le contrat (client, date, horaires, lieu, formule, prix, acompte).
+function copyForContract(id) {
+  const r = byId(id);
+  if (!r) return;
+  const text = JSON.stringify({ app: 'booth-planner', kind: 'contrat', version: 2, reservations: [r] });
+  const done = () => { haptic(); toast('📋 Copié ! Sur le Mac : ⌘V dans l\'app Contrat photobooth', 4000); };
+  const fallback = () => {
+    const ta = document.createElement('textarea');
+    ta.value = text; ta.setAttribute('readonly', ''); ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select(); ta.setSelectionRange(0, text.length);
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+    ta.remove();
+    if (ok) done(); else toast('⚠️ Copie impossible');
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, fallback);
+  else fallback();
+}
+
 async function exportBackup() {
   const name = `booth-planner-sauvegarde-${todayKey()}.json`;
   const payload = { reservations: state.reservations, settings: state.settings };
@@ -1756,7 +1779,7 @@ function openClient(key) {
 
 document.addEventListener('click', (e) => {
   if (isLocked()) return;
-  const t = e.target.closest('[data-tab],[data-act],[data-day],[data-open],[data-new-on],[data-edit],[data-delete],[data-confirm],[data-ics],[data-close],[data-client],[data-new-client],[data-setcal],[data-step],[data-setstage]');
+  const t = e.target.closest('[data-tab],[data-act],[data-day],[data-open],[data-new-on],[data-edit],[data-delete],[data-confirm],[data-ics],[data-contract],[data-close],[data-client],[data-new-client],[data-setcal],[data-step],[data-setstage]');
   if (!t) return;
   const d = t.dataset;
 
@@ -1771,6 +1794,7 @@ document.addEventListener('click', (e) => {
   if (d.delete) { deleteReservation(d.delete); return; }
   if (d.confirm) { confirmReservation(d.confirm); return; }
   if (d.ics) { exportIcs(d.ics); return; }
+  if (d.contract) { copyForContract(d.contract); return; }
   if (d.newOn) { openForm({ date: d.newOn, status: d.status, stage: d.stage, cal: d.ncal }); return; }
   if (d.newClient !== undefined) {
     const c = clients().find((x) => x.key === d.newClient);

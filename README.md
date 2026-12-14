@@ -72,6 +72,15 @@ développeur Apple.
   telles quelles (les mariages reçoivent automatiquement l'étape
   correspondante).
 
+## 📋 Lien avec l'app « Contrat photobooth » du Mac
+
+Sur la fiche d'une réservation (📸 ou 💍), le bouton **Copier pour le
+contrat (Mac)** copie la réservation. Grâce au presse-papiers universel
+d'Apple (même identifiant Apple, Wi-Fi et Bluetooth activés), il suffit
+ensuite de faire **⌘V** dans l'app « Contrat photobooth – 360 WORLD » sur
+le Mac : le contrat se remplit (client, date, horaires, lieu, formule,
+prix, acompte). Rien ne passe par Internet.
+
 ## Confidentialité
 
 Toutes les données restent **sur l'iPhone**, dans l'application. Rien n'est
