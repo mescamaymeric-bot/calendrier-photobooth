@@ -65,6 +65,7 @@ const state = {
   listFilter: 'upcoming',
   listSearch: '',
   clientSearch: '',
+  statsYear: new Date().getFullYear(),
 };
 
 /* ---------------- Storage ---------------- */
@@ -632,6 +633,7 @@ function render() {
   if (state.tab === 'calendar') renderCalendar();
   else if (state.tab === 'list') renderList();
   else if (state.tab === 'clients') renderClients();
+  else if (state.tab === 'stats') renderStats();
   else renderSettings();
 }
 
@@ -878,6 +880,106 @@ function renderClientBody() {
     </button>`).join('');
 }
 
+/* ---------- Chiffres ---------- */
+
+// Type de prestation : le calendrier Mariages forme un type à lui seul ;
+// les réservations Photobooth sont regroupées par type d'événement.
+function prestaType(r) {
+  if (isWedding(r)) return { key: 'wedding', label: 'Mariages', icon: '💍', cal: 'wedding' };
+  const t = (r.eventType || '').trim();
+  return { key: `b:${t}`, label: t || 'Type non précisé', icon: '📸', cal: 'booth' };
+}
+
+function shortMoney(n) {
+  if (!n) return '';
+  return n >= 1000 ? `${(n / 1000).toLocaleString('fr-FR', { maximumFractionDigits: 1 })} k` : String(Math.round(n));
+}
+
+// Chiffre d'affaires = prix des réservations louées / confirmées dont la date
+// tombe dans l'année choisie ; les demandes en attente sont comptées à part.
+function renderStats() {
+  const y = state.statsYear;
+  const price = (r) => Number(r.price) || 0;
+  const ofYear = (yr) => state.reservations.filter((r) => inView(r) && r.start.slice(0, 4) === String(yr));
+  const sum = (list, f) => list.reduce((acc, r) => acc + f(r), 0);
+  const list = ofYear(y);
+  const booked = list.filter((r) => r.status === 'booked');
+  const pending = list.filter((r) => r.status === 'pending');
+  const total = sum(booked, price);
+  const deposits = sum(booked, (r) => Math.min(Number(r.deposit) || 0, price(r)));
+  const pendingTotal = sum(pending, price);
+  const prevTotal = sum(ofYear(y - 1).filter((r) => r.status === 'booked'), price);
+
+  const types = new Map();
+  list.forEach((r) => {
+    const t = prestaType(r);
+    const e = types.get(t.key) || { ...t, n: 0, ca: 0, pn: 0, pca: 0 };
+    if (r.status === 'booked') { e.n += 1; e.ca += price(r); } else { e.pn += 1; e.pca += price(r); }
+    types.set(t.key, e);
+  });
+  const rows = [...types.values()].sort((a, b) => b.ca - a.ca || b.pca - a.pca);
+  const maxCa = Math.max(1, ...rows.map((t) => t.ca));
+
+  const months = Array.from({ length: 12 }, (_, m) => sum(booked.filter((r) => Number(r.start.slice(5, 7)) === m + 1), price));
+  const maxMonth = Math.max(1, ...months);
+  const now = new Date();
+  const thisMonth = now.getFullYear() === y ? now.getMonth() : -1;
+
+  let delta = '';
+  if (prevTotal > 0) {
+    const pct = Math.round(((total - prevTotal) / prevTotal) * 100);
+    delta = `<span class="ca-delta ${pct > 0 ? 'up' : pct < 0 ? 'down' : ''}">${pct > 0 ? '+' : ''}${pct} % par rapport à ${y - 1} (${fmt.money(prevTotal)})</span>`;
+  }
+
+  const typeRows = rows.map((t) => `
+    <div class="type-row">
+      <div class="tl">${t.icon} ${esc(t.label)}</div>
+      <div class="tv">${fmt.money(t.ca)}</div>
+      <div class="tm">${t.n} prestation${t.n > 1 ? 's' : ''}${t.n ? ` · moy. ${fmt.money(t.ca / t.n)}` : ''}${t.pn ? ` · + ${fmt.money(t.pca)} en attente (${t.pn})` : ''}</div>
+      <div class="tp">${total ? Math.round((t.ca / total) * 100) : 0} %</div>
+      <div class="type-bar ${t.cal}"><i style="width:${Math.round((t.ca / maxCa) * 100)}%"></i></div>
+    </div>`).join('');
+
+  const monthCols = months.map((v, m) => `
+    <div class="month ${m === thisMonth ? 'now' : ''}" title="${esc(fmt.monthYear(new Date(y, m, 1)))} : ${fmt.money(v)}">
+      <b>${shortMoney(v)}</b>
+      <i class="${v ? '' : 'zero'}" style="height:${v ? Math.max(4, Math.round((v / maxMonth) * 100)) : 2}%"></i>
+      <span>${'JFMAMJJASOND'[m]}</span>
+    </div>`).join('');
+
+  view.innerHTML = `
+    <header class="header">
+      <div><div class="eyebrow">${esc(state.settings.company || 'Photobooth')}</div><h1 class="title">Chiffres ${y}</h1></div>
+      <div class="header-actions">
+        <button class="icon-btn" data-act="stats-prev" aria-label="Année précédente">${ICON.chevL}</button>
+        <button class="icon-btn" data-act="stats-next" aria-label="Année suivante">${ICON.chevR}</button>
+      </div>
+    </header>
+
+    ${calSwitchHTML()}
+
+    <div class="ca-hero">
+      <div class="ca-big">${fmt.money(total)}</div>
+      <div class="ca-sub">de chiffre d'affaires ${state.cal === 'all' ? '' : `${CALENDARS[state.cal].icon} `}en ${y} · ${booked.length} prestation${booked.length > 1 ? 's' : ''}${booked.length ? ` · panier moyen ${fmt.money(total / booked.length)}` : ''}</div>
+      ${delta}
+    </div>
+
+    <div class="stats">
+      <div class="stat"><div class="v sm">${fmt.money(deposits)}</div><div class="l">Acomptes reçus</div></div>
+      <div class="stat booked"><div class="v sm">${fmt.money(total - deposits)}</div><div class="l">Reste à encaisser</div></div>
+      <div class="stat pending"><div class="v sm">${fmt.money(pendingTotal)}</div><div class="l">En attente (${pending.length})</div></div>
+    </div>
+
+    <h2 class="section-title">Par type de prestation</h2>
+    ${rows.length ? `<div class="group">${typeRows}</div>` : emptyHTML('📊', `Aucune réservation en ${y}`, 'Les chiffres apparaissent dès qu\'une réservation a un prix.')}
+
+    <h2 class="section-title">Mois par mois</h2>
+    <div class="group months" aria-label="Chiffre d'affaires par mois">${monthCols}</div>
+
+    <p class="hint">Chiffre d'affaires : prix des réservations louées ou confirmées dont la date tombe en ${y}. Les demandes en attente sont comptées à part. Le type vient du champ « Type » des réservations Photobooth.</p>
+  `;
+}
+
 /* ---------- Réglages ---------- */
 
 function renderSettings() {
@@ -956,7 +1058,7 @@ function renderSettings() {
 3. Choisissez <b>« Sur l'écran d'accueil »</b>.
 L'appli s'ouvrira alors en plein écran, comme une app de l'App Store, même sans connexion.</div></div>`}
 
-    <div class="brand"><img src="icons/icon-192.png" alt="">Booth Planner · v3.0</div>
+    <div class="brand"><img src="icons/icon-192.png" alt="">Booth Planner · v3.1</div>
     <input type="file" id="importFile" accept="application/json,.json" hidden>
   `;
 
@@ -1808,6 +1910,8 @@ document.addEventListener('click', (e) => {
   if (t.hasAttribute('data-close')) { closeSheet(sheets[sheets.length - 1]); return; }
 
   switch (d.act) {
+    case 'stats-prev': state.statsYear -= 1; render(); break;
+    case 'stats-next': state.statsYear += 1; render(); break;
     case 'prev': shiftMonth(-1); break;
     case 'next': shiftMonth(1); break;
     case 'today': state.month = startOfMonth(new Date()); render(); break;
