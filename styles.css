@@ -188,7 +188,7 @@ svg { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width:
 /* ---------- Tab bar ---------- */
 .tabbar {
   position: fixed; left: 0; right: 0; bottom: 0; z-index: 20;
-  display: grid; grid-template-columns: repeat(4, 1fr);
+  display: grid; grid-template-columns: repeat(5, 1fr);
   height: calc(var(--tabbar-h) + var(--safe-bottom)); padding-bottom: var(--safe-bottom);
   background: color-mix(in srgb, var(--card) 78%, transparent);
   -webkit-backdrop-filter: saturate(180%) blur(20px); backdrop-filter: saturate(180%) blur(20px);
@@ -469,3 +469,29 @@ body[data-mode="wedding"] {
 body.is-locked .tabbar, body.is-locked .fab { display: none; }
 @media (prefers-reduced-motion: reduce) { .pin-dots.shake { animation: none; } }
 @media (max-height: 640px) { .pin-pad { grid-template-columns: repeat(3, 66px); gap: 12px 20px; } .pin-pad button { width: 66px; height: 66px; } }
+
+/* ---------- Chiffres (CA par type de prestation) ---------- */
+.ca-hero { background: var(--card); border-radius: 22px; box-shadow: var(--shadow); padding: 18px 18px 16px; margin-bottom: 10px; }
+.ca-big { font-size: clamp(34px, 10vw, 46px); font-weight: 800; letter-spacing: -0.03em; line-height: 1.05; white-space: nowrap;
+  background: linear-gradient(135deg, var(--accent), var(--accent-2)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+.ca-sub { color: var(--muted); font-size: 14px; margin-top: 6px; }
+.ca-delta { display: inline-block; margin-top: 10px; font-size: 13px; font-weight: 700; padding: 4px 10px; border-radius: 999px; background: var(--card-2); color: var(--muted); }
+.ca-delta.up { background: var(--free-soft); color: var(--free); }
+.ca-delta.down { background: var(--booked-soft); color: var(--booked); }
+.stat .v.sm { font-size: 18px; white-space: nowrap; }
+.type-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 12px; padding: 14px 16px; border-bottom: 0.5px solid var(--line); }
+.type-row:last-child { border-bottom: 0; }
+.type-row .tl { font-weight: 700; font-size: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.type-row .tv { font-weight: 800; font-size: 16px; text-align: right; white-space: nowrap; }
+.type-row .tm { color: var(--muted); font-size: 13px; }
+.type-row .tp { color: var(--muted); font-size: 13px; text-align: right; white-space: nowrap; }
+.type-bar { grid-column: 1 / -1; height: 8px; border-radius: 4px; background: var(--card-2); margin-top: 6px; overflow: hidden; }
+.type-bar i { display: block; height: 100%; border-radius: 4px; background: var(--c-booth); }
+.type-bar.wedding i { background: var(--c-wedding); }
+.months { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 4px; height: 170px; padding: 14px 10px 10px; align-items: end; }
+.month { display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 100%; gap: 4px; min-width: 0; }
+.month b { font-size: 10px; font-weight: 700; color: var(--muted); white-space: nowrap; }
+.month i { display: block; width: 100%; max-width: 22px; min-height: 2px; border-radius: 6px 6px 3px 3px; background: linear-gradient(180deg, var(--accent-2), var(--accent)); }
+.month i.zero { opacity: 0.25; }
+.month span { font-size: 11px; color: var(--muted); font-weight: 600; }
+.month.now span { color: var(--accent); font-weight: 800; }
