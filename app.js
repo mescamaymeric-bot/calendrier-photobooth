@@ -56,6 +56,30 @@ const WEDDING_TODOS = [
   ['balance', 'Solde réglé'],
 ];
 
+// Grille tarifaire (édition 2026, TTC) : forfaits photos + déplacement.
+// Modifiable dans Réglages → Grille tarifaire.
+const PACK_SIZES = [100, 150, 200, 250, 300, 400, 500, 600];
+const TRAVEL_TIERS = [20, 40, 50, 70]; // bornes hautes en km ; au-delà : sur devis
+const DEFAULT_PRICING = {
+  packs: { 100: 229, 150: 249, 200: 279, 250: 299, 300: 329, 400: 379, 500: 429, 600: 479 },
+  travel: [0, 25, 35, 45],
+};
+
+// Matériel à cocher sur la fiche « Jour J »
+const GEAR_ITEMS = [
+  ['booth', 'Borne photobooth + pied'],
+  ['printer', 'Imprimante'],
+  ['paper', 'Papier et cartouches'],
+  ['template', 'Cadre / template chargé dans la borne'],
+  ['backdrop', 'Fond / décor'],
+  ['props', 'Accessoires'],
+  ['power', 'Rallonge et multiprise'],
+  ['light', 'Éclairage'],
+  ['qr', 'QR code de la galerie'],
+  ['guestbook', 'Livre d\'or'],
+];
+const BACKUP_REMIND_DAYS = 14;
+
 const state = {
   reservations: [],
   settings: { company: 'Mon Photobooth', cal: 'all' },
@@ -96,6 +120,13 @@ function cleanReservation(raw) {
     options: Array.isArray(raw.options) ? raw.options.filter((o) => WEDDING_OPTIONS.includes(o)) : [],
     checklist: {},
   };
+  if (raw.photos === 'devis' || PACK_SIZES.includes(Number(raw.photos))) r.photos = String(raw.photos);
+  if (/^\d{1,4}(\.\d{1,2})?$/.test(String(raw.km ?? ''))) r.km = String(raw.km);
+  if (raw.gear && typeof raw.gear === 'object') {
+    const gear = {};
+    GEAR_ITEMS.forEach(([k]) => { if (raw.gear[k] === true) gear[k] = true; });
+    if (Object.keys(gear).length) r.gear = gear;
+  }
   if (WEDDING_STAGES.some((st) => st.key === raw.stage)) r.stage = raw.stage;
   Object.entries(TEXT_FIELDS).forEach(([f, max]) => {
     if (raw[f] !== undefined && raw[f] !== null && raw[f] !== '') r[f] = String(raw[f]).slice(0, max);
@@ -122,9 +153,63 @@ function cleanSettings(raw) {
   if (raw && typeof raw === 'object') {
     if (typeof raw.company === 'string' && raw.company.trim()) out.company = raw.company.trim().slice(0, 80);
     if (CAL_MODES.includes(raw.cal)) out.cal = raw.cal;
+    if (typeof raw.lastBackup === 'string' && raw.lastBackup.length <= 40 && !Number.isNaN(Date.parse(raw.lastBackup))) out.lastBackup = raw.lastBackup;
+    if (raw.pricing && typeof raw.pricing === 'object') out.pricing = cleanPricing(raw.pricing);
   }
   return out;
 }
+
+function cleanPricing(raw) {
+  const num = (v, dflt) => {
+    const n = Number(v);
+    return v !== '' && v !== null && Number.isFinite(n) && n >= 0 && n <= 100000 ? Math.round(n * 100) / 100 : dflt;
+  };
+  const packs = {};
+  PACK_SIZES.forEach((n) => { packs[n] = num(raw.packs && raw.packs[n], DEFAULT_PRICING.packs[n]); });
+  const travel = TRAVEL_TIERS.map((_, i) => num(Array.isArray(raw.travel) ? raw.travel[i] : undefined, DEFAULT_PRICING.travel[i]));
+  return { packs, travel };
+}
+
+function pricing() { return state.settings.pricing || DEFAULT_PRICING; }
+
+// Prix selon la grille : forfait photos + déplacement (km aller).
+function quote(r) {
+  const photos = String(r.photos || '');
+  if (!photos) return { none: true };
+  const p = pricing();
+  const kmTxt = String(r.km ?? '').trim();
+  const km = kmTxt === '' ? 0 : Number(kmTxt);
+  const pack = photos === 'devis' ? null : p.packs[photos] ?? null;
+  const tier = Number.isFinite(km) ? TRAVEL_TIERS.findIndex((t) => km <= t) : -1;
+  const travel = tier === -1 ? null : p.travel[tier];
+  const notes = [];
+  if (pack === null) notes.push('700 photos et + : sur devis');
+  if (travel === null) notes.push('plus de 70 km : déplacement sur devis');
+  return { pack, travel, km, kmSet: kmTxt !== '', total: pack !== null && travel !== null ? pack + travel : null, notes };
+}
+
+function photosLabel(r) {
+  if (!r.photos) return '';
+  return r.photos === 'devis' ? '700 photos et +' : `${r.photos} photos`;
+}
+function travelLabel(r) {
+  if (!r.km) return '';
+  const q = quote({ photos: '100', km: r.km });
+  return `${r.km} km${q.travel === null ? ' (sur devis)' : q.travel === 0 ? ' (offert)' : ` (${fmt.money(q.travel)})`}`;
+}
+
+// Jours écoulés depuis la dernière sauvegarde (null : jamais)
+function backupAge() {
+  const t = Date.parse(state.settings.lastBackup || '');
+  return Number.isNaN(t) ? null : Math.max(0, Math.floor((Date.now() - t) / 86400000));
+}
+function ageLabel(days) {
+  if (days === null) return 'jamais';
+  if (days === 0) return 'aujourd\'hui';
+  if (days === 1) return 'hier';
+  return `il y a ${days} jours`;
+}
+function gearFor(r) { return GEAR_ITEMS.filter(([k]) => k !== 'guestbook' || (r.options || []).includes('Livre d\'or') || (r.gear || {}).guestbook); }
 
 function applyPayload(p) {
   state.reservations = cleanList(p && p.reservations);
@@ -149,26 +234,41 @@ function normalize(r) {
   return r;
 }
 
-/* ---------- Verrouillage par code et chiffrement ----------
-   Quand le verrouillage est activé, rien n'est plus stocké en clair :
-   réservations et réglages sont chiffrés en AES-GCM 256 bits, avec une clé
-   dérivée du code par PBKDF2-SHA-256 (600 000 itérations, sel aléatoire).
-   La clé n'existe qu'en mémoire, pendant que l'appli est déverrouillée. */
+/* ---------- Verrouillage par code, Face ID et chiffrement ----------
+   Quand le verrouillage est activé, rien n'est stocké en clair :
+   - réservations et réglages sont chiffrés en AES-GCM 256 bits avec une clé
+     aléatoire (la « clé des données »), qui n'existe en clair qu'en mémoire,
+     pendant que l'appli est déverrouillée ;
+   - cette clé est elle-même enveloppée (AES-KW) :
+       · par une clé dérivée du code (PBKDF2-SHA-256, 600 000 itérations,
+         sel aléatoire) ;
+       · et, si Face ID est activé, par une clé produite par la puce sécurisée
+         de l'iPhone via une clé d'accès (passkey, extension WebAuthn « PRF »).
+         Face ID ne connaît donc jamais le code, et le code n'est jamais stocké.
+   Les sauvegardes sont chiffrées avec un mot de passe à part (10 caractères
+   minimum), pour qu'un fichier perdu ne puisse pas être « deviné ». */
 
 const VAULT_KEY = 'boothplanner.vault.v1';
 const LOCK_STATE_KEY = 'boothplanner.lockstate.v1';
 const KDF_ITERATIONS = 600000;
 const CODE_LENGTH = 6;
-const AUTO_LOCK_MS = 60 * 1000;
-const VAULT_AAD = new TextEncoder().encode('boothplanner.vault.v1');
-const vault = { key: null, salt: null, iter: KDF_ITERATIONS };
+const AUTO_LOCK_MS = 60 * 1000; // hors de l'appli
+const IDLE_LOCK_MS = 5 * 60 * 1000; // dans l'appli, sans toucher l'écran
+const utf8 = (s) => new TextEncoder().encode(s);
+const VAULT_AAD = utf8('boothplanner.vault.v1');
+const BACKUP_AAD = utf8('boothplanner.backup.v1');
+const BIO_INFO = utf8('boothplanner.faceid.v1');
+// key : clé des données (non exportable) ; meta : enveloppes { pin, bio }
+const vault = { key: null, meta: null };
 
 const cryptoOK = () => !!(window.isSecureContext && window.crypto && crypto.subtle);
 const hasVault = () => { try { return localStorage.getItem(VAULT_KEY) !== null; } catch (e) { return false; } };
 const isLocked = () => hasVault() && !vault.key;
+const bioSupported = () => !!(cryptoOK() && window.PublicKeyCredential && navigator.credentials);
+const hasBio = () => !!(vault.meta && vault.meta.bio) && bioSupported();
 
 function toB64(buf) {
-  const bytes = new Uint8Array(buf);
+  const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
   let bin = '';
   for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
   return btoa(bin);
@@ -179,26 +279,102 @@ function fromB64(str) {
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out;
 }
+const B64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const okB64 = (s, max) => typeof s === 'string' && s.length > 0 && s.length <= max && B64_RE.test(s);
+const okIter = (n) => Number.isInteger(n) && n >= 100000 && n <= 5000000;
+
+// Boîte chiffrée « simple » (ancien coffre v1 et sauvegardes)
 function validBox(b) {
-  return !!b && b.v === 1 && Number.isInteger(b.iter) && b.iter >= 100000 && b.iter <= 5000000
-    && typeof b.salt === 'string' && b.salt.length <= 64 && typeof b.iv === 'string' && b.iv.length <= 32 && typeof b.ct === 'string';
+  return !!b && typeof b === 'object' && b.v === 1 && okIter(b.iter) && okB64(b.salt, 64) && okB64(b.iv, 32) && okB64(b.ct, 40000000);
 }
-async function deriveKey(code, salt, iter) {
-  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(code), 'PBKDF2', false, ['deriveKey']);
+function validVault(b) {
+  if (!b || typeof b !== 'object') return false;
+  if (b.v === 1) return validBox(b);
+  const pinOK = !!b.pin && okIter(b.pin.iter) && okB64(b.pin.salt, 64) && okB64(b.pin.wk, 80);
+  const bioOK = b.bio === undefined || (!!b.bio && okB64(b.bio.cred, 1400) && okB64(b.bio.salt, 64) && okB64(b.bio.wk, 80));
+  return b.v === 2 && pinOK && bioOK && okB64(b.iv, 32) && okB64(b.ct, 40000000);
+}
+
+async function pbkdf2(secret, salt, iter, alg, usages) {
+  const base = await crypto.subtle.importKey('raw', utf8(secret), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: iter }, base, alg, false, usages);
+}
+// Clé de chiffrement directe (ancien coffre et sauvegardes)
+const deriveKey = (secret, salt, iter) => pbkdf2(secret, salt, iter, { name: 'AES-GCM', length: 256 }, ['encrypt', 'decrypt']);
+// Clé qui enveloppe la clé des données
+const pinKek = (code, salt, iter) => pbkdf2(code, salt, iter, { name: 'AES-KW', length: 256 }, ['wrapKey', 'unwrapKey']);
+async function prfKek(secret) {
+  const base = await crypto.subtle.importKey('raw', secret, 'HKDF', false, ['deriveKey']);
   return crypto.subtle.deriveKey(
-    { name: 'PBKDF2', hash: 'SHA-256', salt, iterations: iter },
-    base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'],
+    { name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(32), info: BIO_INFO },
+    base, { name: 'AES-KW', length: 256 }, false, ['wrapKey', 'unwrapKey'],
   );
 }
-async function sealBox(key, salt, iter, obj) {
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: VAULT_AAD }, key, new TextEncoder().encode(JSON.stringify(obj)));
-  return { v: 1, kdf: 'PBKDF2-SHA256', iter, salt: toB64(salt), iv: toB64(iv), ct: toB64(ct) };
+const newDataKey = () => crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']);
+async function wrapDataKey(kek, key) { return toB64(await crypto.subtle.wrapKey('raw', key, kek, 'AES-KW')); }
+// Une mauvaise clé fait échouer le déballage (contrôle d'intégrité AES-KW)
+function unwrapDataKey(kek, wk, extractable = false) {
+  return crypto.subtle.unwrapKey('raw', fromB64(wk), kek, 'AES-KW', { name: 'AES-GCM', length: 256 }, extractable, ['encrypt', 'decrypt']);
 }
-async function openBox(key, box) {
-  if (!validBox(box)) throw new Error('format');
-  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromB64(box.iv), additionalData: VAULT_AAD }, key, fromB64(box.ct));
+// Copie non exportable de la clé, pour la session
+async function sessionKey(key) {
+  return crypto.subtle.importKey('raw', await crypto.subtle.exportKey('raw', key), { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+}
+async function sealData(key, obj, aad = VAULT_AAD) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad }, key, utf8(JSON.stringify(obj)));
+  return { iv: toB64(iv), ct: toB64(ct) };
+}
+async function openData(key, box, aad = VAULT_AAD) {
+  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromB64(box.iv), additionalData: aad }, key, fromB64(box.ct));
   return JSON.parse(new TextDecoder().decode(pt));
+}
+async function newPinWrap(code, dataKey) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  return { iter: KDF_ITERATIONS, salt: toB64(salt), wk: await wrapDataKey(await pinKek(code, salt, KDF_ITERATIONS), dataKey) };
+}
+function snapshot() { return JSON.parse(JSON.stringify({ reservations: state.reservations, settings: state.settings })); }
+async function writeVault(key, meta, payload) {
+  const data = await sealData(key, payload);
+  const box = { v: 2, pin: meta.pin, ...(meta.bio ? { bio: meta.bio } : {}), ...data };
+  localStorage.setItem(VAULT_KEY, JSON.stringify(box));
+}
+
+// Ouvre le coffre avec le code. extractable : pour ré-envelopper la clé
+// (changement de code, activation de Face ID), jamais pour la session.
+async function openWithCode(code, extractable = false) {
+  const box = readJSON(VAULT_KEY);
+  if (!validVault(box)) throw new Error('format');
+  if (box.v === 1) {
+    const payload = await openData(await deriveKey(code, fromB64(box.salt), box.iter), box);
+    return { box, payload, legacy: true };
+  }
+  const key = await unwrapDataKey(await pinKek(code, fromB64(box.pin.salt), box.pin.iter), box.pin.wk, extractable);
+  return { box, key, payload: await openData(key, box) };
+}
+
+// Face ID : la clé d'accès renvoie un secret (PRF) propre à cette appli.
+async function bioKek(bio, signal) {
+  const cred = await navigator.credentials.get({
+    signal,
+    publicKey: {
+      challenge: crypto.getRandomValues(new Uint8Array(32)),
+      rpId: location.hostname,
+      allowCredentials: [{ type: 'public-key', id: fromB64(bio.cred) }],
+      userVerification: 'required',
+      timeout: 60000,
+      extensions: { prf: { eval: { first: fromB64(bio.salt) } } },
+    },
+  });
+  const prf = cred && cred.getClientExtensionResults().prf;
+  if (!prf || !prf.results || !prf.results.first) throw new Error('prf');
+  return prfKek(prf.results.first);
+}
+async function openWithBio(signal) {
+  const box = readJSON(VAULT_KEY);
+  if (!validVault(box) || box.v !== 2 || !box.bio) throw new Error('nobio');
+  const key = await unwrapDataKey(await bioKek(box.bio, signal), box.bio.wk);
+  return { box, key, payload: await openData(key, box) };
 }
 
 // Les écritures chiffrées sont mises en file pour garder leur ordre.
@@ -206,11 +382,10 @@ let saveChain = Promise.resolve();
 function save() {
   if (hasVault()) {
     if (!vault.key) return saveChain; // verrouillé : on n'écrit jamais rien, et surtout rien en clair
-    const snapshot = JSON.parse(JSON.stringify({ reservations: state.reservations, settings: state.settings }));
-    const { key, salt, iter } = vault;
+    const snap = snapshot();
+    const { key, meta } = vault;
     saveChain = saveChain
-      .then(() => sealBox(key, salt, iter, snapshot))
-      .then((box) => localStorage.setItem(VAULT_KEY, JSON.stringify(box)))
+      .then(() => writeVault(key, meta, snap))
       .catch(() => toast('⚠️ Impossible d\'enregistrer'));
     return saveChain;
   }
@@ -246,12 +421,23 @@ function weakCode(c) {
   const step = (k) => d.every((x, i) => i === 0 || x === (d[i - 1] + k) % 10);
   if (step(1) || step(9)) return 'Code trop simple (suite de chiffres)';
   if (/^(\d\d)\1\1$/.test(c) || /^(\d{3})\1$/.test(c)) return 'Code trop simple (motif répété)';
+  if (/^(19|20)\d\d$/.test(c.slice(2)) && Number(c.slice(0, 2)) <= 31) return 'Évitez une date (anniversaire…)';
+  return null;
+}
+
+function weakPassword(p) {
+  if (p.length < 10) return 'Au moins 10 caractères';
+  if (/^(.)\1+$/.test(p)) return 'Mot de passe trop simple';
+  if (/^(azerty|qwerty|motdepasse|password|123456|photobooth|boothplanner)/i.test(p)) return 'Mot de passe trop courant';
+  const kinds = [/[a-z]/, /[A-Z]/, /\d/, /[^A-Za-z0-9]/].filter((re) => re.test(p)).length;
+  if (kinds < 2 && p.length < 16) return 'Mélangez lettres et chiffres (ou 16 caractères minimum)';
   return null;
 }
 
 // Écran de saisie d'un code (plein écran, pavé numérique). Résout avec le
-// code quand `validate` l'accepte (retourne null), ou null si annulé.
-function askCode({ title, subtitle, cancellable = true, forgot = false, validate }) {
+// code quand `validate` l'accepte (retourne null), 'bio' si Face ID a
+// réussi, ou null si annulé.
+function askCode({ title, subtitle, cancellable = true, forgot = false, validate, bio = null, autoBio = false }) {
   return new Promise((resolve) => {
     const el = document.createElement('div');
     el.className = 'lock';
@@ -264,6 +450,7 @@ function askCode({ title, subtitle, cancellable = true, forgot = false, validate
         <p class="lock-sub">${esc(subtitle)}</p>
         <div class="pin-dots" aria-hidden="true">${'<i></i>'.repeat(CODE_LENGTH)}</div>
         <p class="lock-err" role="status" aria-live="assertive"></p>
+        ${bio ? `<button type="button" class="bio-btn" data-pin-bio>${ICON.faceid}Utiliser Face ID</button>` : ''}
         <div class="pin-pad">
           ${[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => `<button type="button" data-pin="${n}">${n}</button>`).join('')}
           ${cancellable ? '<button type="button" class="pin-ghost" data-pin-cancel>Annuler</button>' : '<span></span>'}
@@ -276,6 +463,8 @@ function askCode({ title, subtitle, cancellable = true, forgot = false, validate
 
     let code = '';
     let busy = false;
+    let closed = false;
+    let bioCtl = null; // Face ID en cours (annulé dès qu'on tape le code)
     const dotsBox = el.querySelector('.pin-dots');
     const dots = el.querySelectorAll('.pin-dots i');
     const err = el.querySelector('.lock-err');
@@ -286,11 +475,23 @@ function askCode({ title, subtitle, cancellable = true, forgot = false, validate
       else if (e.key === 'Escape' && cancellable) close(null);
     };
     function close(value) {
+      if (closed) return;
+      closed = true;
+      if (bioCtl) bioCtl.abort();
       document.removeEventListener('keydown', onKey);
       el.remove();
       resolve(value);
     }
     el.cancel = () => close(null);
+    function shake(msg) {
+      err.textContent = msg;
+      code = '';
+      paint();
+      dotsBox.classList.remove('shake');
+      void dotsBox.offsetWidth; // relance l'animation
+      dotsBox.classList.add('shake');
+      haptic();
+    }
     async function submit() {
       busy = true;
       el.classList.add('busy');
@@ -300,15 +501,26 @@ function askCode({ title, subtitle, cancellable = true, forgot = false, validate
       busy = false;
       el.classList.remove('busy');
       if (!msg) { close(code); return; }
-      err.textContent = msg;
-      code = '';
-      paint();
-      dotsBox.classList.remove('shake');
-      void dotsBox.offsetWidth; // relance l'animation
-      dotsBox.classList.add('shake');
-      haptic();
+      shake(msg);
+    }
+    // Le pavé reste utilisable pendant Face ID : taper le code l'annule.
+    async function useBio(silent) {
+      if (busy || closed) return;
+      if (bioCtl) bioCtl.abort();
+      const ctl = new AbortController();
+      bioCtl = ctl;
+      if (!silent) err.textContent = 'Face ID…';
+      try {
+        await bio(ctl.signal);
+        if (!ctl.signal.aborted) close('bio');
+      } catch (e) {
+        if (!ctl.signal.aborted && !closed && !silent) err.textContent = 'Face ID non reconnu : tapez votre code';
+      } finally {
+        if (bioCtl === ctl) bioCtl = null;
+      }
     }
     function press(k) {
+      if (bioCtl) { bioCtl.abort(); bioCtl = null; if (err.textContent === 'Face ID…') err.textContent = ''; }
       if (busy) return;
       if (k === 'del') { code = code.slice(0, -1); paint(); return; }
       if (code.length >= CODE_LENGTH) return;
@@ -318,9 +530,10 @@ function askCode({ title, subtitle, cancellable = true, forgot = false, validate
       if (code.length === CODE_LENGTH) setTimeout(submit, 120);
     }
     el.addEventListener('click', (e) => {
-      const b = e.target.closest('[data-pin],[data-pin-cancel],[data-pin-forgot]');
+      const b = e.target.closest('[data-pin],[data-pin-cancel],[data-pin-forgot],[data-pin-bio]');
       if (!b) return;
       if (b.hasAttribute('data-pin-cancel')) { close(null); return; }
+      if (b.hasAttribute('data-pin-bio')) { useBio(false); return; }
       if (b.hasAttribute('data-pin-forgot')) {
         if (confirm('Code oublié ?\n\nVos données sont chiffrées : sans le code, personne ne peut les lire.\n\nLa seule solution est de TOUT EFFACER sur cet iPhone, puis de restaurer une sauvegarde (Réglages → Restaurer une sauvegarde).')
           && confirm('Effacer définitivement toutes les données de l\'appli sur cet iPhone ?')) {
@@ -332,33 +545,56 @@ function askCode({ title, subtitle, cancellable = true, forgot = false, validate
       press(b.dataset.pin);
     });
     document.addEventListener('keydown', onKey);
+    // Face ID se propose tout seul (si l'iPhone l'autorise sans toucher l'écran)
+    if (bio && autoBio) setTimeout(() => useBio(true), 350);
   });
 }
 
 function wipeEverything() {
   [VAULT_KEY, LOCK_STATE_KEY, STORE_KEY, SETTINGS_KEY].forEach((k) => { try { localStorage.removeItem(k); } catch (e) { /* rien */ } });
   vault.key = null;
-  vault.salt = null;
+  vault.meta = null;
+}
+
+function metaOf(box) { return { pin: box.pin, ...(box.bio ? { bio: box.bio } : {}) }; }
+
+// Ancien coffre (clé tirée directement du code) → nouveau format, au
+// premier déverrouillage. Les données ne sont jamais écrites en clair.
+async function migrateVault(code, payload) {
+  const dataKey = await newDataKey();
+  const meta = { pin: await newPinWrap(code, dataKey) };
+  const key = await sessionKey(dataKey);
+  await writeVault(key, meta, payload);
+  Object.assign(vault, { key, meta });
 }
 
 async function tryUnlock(code) {
   const wait = throttleLeft();
   if (wait) return `Trop d'essais. Réessayez dans ${fmtWait(wait)}.`;
-  const box = readJSON(VAULT_KEY);
-  if (!validBox(box)) return 'Données illisibles. Utilisez « Code oublié ».';
+  if (!validVault(readJSON(VAULT_KEY))) return 'Données illisibles. Utilisez « Code oublié ».';
+  let res;
   try {
-    const salt = fromB64(box.salt);
-    const key = await deriveKey(code, salt, box.iter);
-    const payload = await openBox(key, box);
-    Object.assign(vault, { key, salt, iter: box.iter });
-    applyPayload(payload);
-    resetFails();
-    return null;
+    res = await openWithCode(code);
   } catch (e) {
     const st = registerFail();
     return st.until > Date.now() ? `Code incorrect. Trop d'essais : attendez ${fmtWait(st.until - Date.now())}.` : 'Code incorrect';
   }
+  resetFails();
+  if (res.legacy) await migrateVault(code, res.payload);
+  else Object.assign(vault, { key: res.key, meta: metaOf(res.box) });
+  applyPayload(res.payload);
+  return null;
 }
+
+async function bioUnlock(signal) {
+  const res = await openWithBio(signal);
+  if (vault.key || (signal && signal.aborted)) return; // déjà ouvert avec le code
+  Object.assign(vault, { key: res.key, meta: metaOf(res.box) });
+  applyPayload(res.payload);
+  resetFails();
+}
+
+function vaultHasBio() { const b = readJSON(VAULT_KEY); return !!(b && b.v === 2 && b.bio) && bioSupported(); }
 
 let lockOpen = false;
 async function showLock() {
@@ -368,8 +604,15 @@ async function showLock() {
   closeAllSheets();
   view.innerHTML = '';
   document.body.classList.add('is-locked');
+  const withBio = vaultHasBio();
   const code = await askCode({
-    title: 'Booth Planner', subtitle: 'Entrez votre code pour ouvrir l\'appli', cancellable: false, forgot: true, validate: tryUnlock,
+    title: 'Booth Planner',
+    subtitle: withBio ? 'Face ID ou votre code pour ouvrir l\'appli' : 'Entrez votre code pour ouvrir l\'appli',
+    cancellable: false,
+    forgot: true,
+    validate: tryUnlock,
+    bio: withBio ? bioUnlock : null,
+    autoBio: true,
   });
   document.body.classList.remove('is-locked');
   lockOpen = false;
@@ -380,22 +623,24 @@ async function showLock() {
 function lockNow() {
   if (!vault.key) return;
   vault.key = null;
-  vault.salt = null;
+  vault.meta = null;
   state.reservations = [];
   state.settings = { ...DEFAULT_SETTINGS };
   showLock();
 }
 
-function confirmCurrentCode(title) {
+// Redemande le code (ou Face ID si allowBio) avant une action sensible.
+// Résout avec le code, 'bio', ou null si annulé.
+function confirmCurrentCode(title, { allowBio = false, subtitle } = {}) {
+  const bio = allowBio && hasBio();
   return askCode({
     title,
-    subtitle: 'Entrez votre code actuel',
+    subtitle: subtitle || (bio ? 'Face ID ou votre code' : 'Entrez votre code actuel'),
     validate: async (c) => {
       const wait = throttleLeft();
       if (wait) return `Trop d'essais. Réessayez dans ${fmtWait(wait)}.`;
-      const box = readJSON(VAULT_KEY);
       try {
-        await openBox(await deriveKey(c, fromB64(box.salt), box.iter), box);
+        await openWithCode(c);
         resetFails();
         return null;
       } catch (e) {
@@ -403,7 +648,16 @@ function confirmCurrentCode(title) {
         return 'Code incorrect';
       }
     },
+    bio: bio ? (signal) => openWithBio(signal) : null,
+    autoBio: bio,
   });
+}
+
+// Avant d'exporter des données en clair ou de tout effacer : l'appli
+// redemande le code (ou Face ID), comme les applis bancaires.
+async function reauth(title) {
+  if (!hasVault()) return true;
+  return !!(await confirmCurrentCode(title, { allowBio: true }));
 }
 
 async function chooseNewCode() {
@@ -415,25 +669,21 @@ async function chooseNewCode() {
   return again ? code : null;
 }
 
-async function setVaultCode(code) {
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const key = await deriveKey(code, salt, KDF_ITERATIONS);
-  const box = await sealBox(key, salt, KDF_ITERATIONS, { reservations: state.reservations, settings: state.settings });
-  await saveChain;
-  localStorage.setItem(VAULT_KEY, JSON.stringify(box)); // d'abord le coffre…
-  Object.assign(vault, { key, salt, iter: KDF_ITERATIONS });
-  localStorage.removeItem(STORE_KEY); // …ensuite seulement on efface la version en clair
-  localStorage.removeItem(SETTINGS_KEY);
-  resetFails();
-}
-
 async function enableLock() {
   if (!cryptoOK()) { toast('Verrouillage indisponible sur cette page'); return; }
   if (!confirm(`Protéger l'appli par un code à ${CODE_LENGTH} chiffres ?\n\nVos données seront chiffrées sur l'iPhone. Sans le code, elles seront IRRÉCUPÉRABLES : exportez d'abord une sauvegarde.`)) return;
   const code = await chooseNewCode();
   if (!code) return;
   try {
-    await setVaultCode(code);
+    const dataKey = await newDataKey();
+    const meta = { pin: await newPinWrap(code, dataKey) };
+    const key = await sessionKey(dataKey);
+    await saveChain;
+    await writeVault(key, meta, snapshot()); // d'abord le coffre…
+    Object.assign(vault, { key, meta });
+    localStorage.removeItem(STORE_KEY); // …ensuite seulement on efface la version en clair
+    localStorage.removeItem(SETTINGS_KEY);
+    resetFails();
     toast('🔒 Appli protégée par code');
   } catch (e) {
     toast('⚠️ Échec du verrouillage');
@@ -442,11 +692,14 @@ async function enableLock() {
 }
 
 async function changeLockCode() {
-  if (!(await confirmCurrentCode('Changer le code'))) return;
+  const old = await confirmCurrentCode('Changer le code');
+  if (!old) return;
   const code = await chooseNewCode();
   if (!code) return;
   try {
-    await setVaultCode(code);
+    const { key: dataKey } = await openWithCode(old, true);
+    vault.meta = { ...vault.meta, pin: await newPinWrap(code, dataKey) };
+    await save();
     toast('🔑 Nouveau code enregistré');
   } catch (e) {
     toast('⚠️ Échec du changement de code');
@@ -456,19 +709,102 @@ async function changeLockCode() {
 
 async function disableLock() {
   if (!(await confirmCurrentCode('Désactiver le verrouillage'))) return;
-  if (!confirm('Désactiver le verrouillage ?\nVos données seront de nouveau stockées en clair sur l\'iPhone.')) return;
+  if (!confirm('Désactiver le verrouillage ?\nVos données seront de nouveau stockées en clair sur l\'iPhone, et Face ID sera désactivé.')) return;
   await saveChain;
   try {
     localStorage.setItem(STORE_KEY, JSON.stringify(state.reservations)); // d'abord la version en clair…
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(state.settings));
     localStorage.removeItem(VAULT_KEY); // …ensuite on supprime le coffre
     vault.key = null;
-    vault.salt = null;
+    vault.meta = null;
     resetFails();
     toast('Verrouillage désactivé');
   } catch (e) {
     toast('⚠️ Échec');
   }
+  render();
+}
+
+/* ---------- Face ID ---------- */
+
+async function enableBio() {
+  if (!hasVault()) { toast('Activez d\'abord le code'); return; }
+  let available = bioSupported();
+  try { available = available && await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable(); } catch (e) { available = false; }
+  if (!available) { alert('Face ID n\'est pas disponible ici.\n\nIl faut l\'appli installée sur l\'écran d\'accueil d\'un iPhone avec Face ID (iOS 18 ou plus récent).'); return; }
+  const code = await confirmCurrentCode('Activer Face ID');
+  if (!code) return;
+  let dataKey;
+  try { ({ key: dataKey } = await openWithCode(code, true)); } catch (e) { toast('⚠️ Échec'); return; }
+  const prfSalt = crypto.getRandomValues(new Uint8Array(32));
+  let bio = null;
+
+  // iOS n'autorise Face ID qu'après un toucher : chaque étape a son bouton.
+  openSheet({
+    title: 'Face ID',
+    left: '<button class="txt-btn" data-close>Annuler</button>',
+    body: `<div class="day-hero"><div class="dnum bio-hero">${ICON.faceid}</div>
+      <p class="hint" id="bioText">L'iPhone va créer une <b>clé d'accès</b> « Booth Planner » protégée par Face ID. Elle sert uniquement à déverrouiller l'appli : votre code reste valable.</p></div>
+      <button class="btn" id="bioGo">${ICON.faceid} Activer Face ID</button>`,
+    onMount(sheet, entry) {
+      const btn = sheet.querySelector('#bioGo');
+      const text = sheet.querySelector('#bioText');
+      const finish = async (kek) => {
+        bio.wk = await wrapDataKey(kek, dataKey);
+        vault.meta = { ...vault.meta, bio };
+        await save();
+        closeSheet(entry);
+        toast('✅ Face ID activé');
+        render();
+      };
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        try {
+          if (!bio) {
+            const cred = await navigator.credentials.create({
+              publicKey: {
+                rp: { name: 'Booth Planner', id: location.hostname },
+                user: { id: crypto.getRandomValues(new Uint8Array(16)), name: 'Booth Planner', displayName: 'Booth Planner' },
+                challenge: crypto.getRandomValues(new Uint8Array(32)),
+                pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
+                authenticatorSelection: { authenticatorAttachment: 'platform', residentKey: 'preferred', userVerification: 'required' },
+                attestation: 'none',
+                timeout: 60000,
+                extensions: { prf: { eval: { first: prfSalt } } },
+              },
+            });
+            const prf = cred.getClientExtensionResults().prf;
+            if (!prf || prf.enabled === false) throw new Error('noprf');
+            bio = { cred: toB64(cred.rawId), salt: toB64(prfSalt) };
+            if (prf.results && prf.results.first) { await finish(await prfKek(prf.results.first)); return; }
+            // Certains iPhone ne donnent le secret qu'à la première utilisation
+            text.textContent = 'Clé créée. Dernière étape : confirmez une fois avec Face ID.';
+            btn.innerHTML = `${ICON.faceid} Confirmer avec Face ID`;
+            btn.disabled = false;
+            return;
+          }
+          await finish(await bioKek(bio));
+        } catch (e) {
+          btn.disabled = false;
+          if (e && e.message === 'noprf') {
+            closeSheet(entry);
+            alert('Votre iPhone ne permet pas encore de chiffrer avec Face ID.\n\nMettez-le à jour (iOS 18 ou plus récent) et vérifiez que le Trousseau iCloud est activé. Votre code continue de protéger l\'appli.');
+          } else {
+            text.textContent = 'Face ID n\'a pas abouti. Réessayez, ou annulez : votre code reste actif.';
+          }
+        }
+      });
+    },
+  });
+}
+
+async function disableBio() {
+  if (!confirm('Désactiver Face ID ?\nL\'appli se déverrouillera uniquement avec votre code.')) return;
+  const { bio, ...rest } = vault.meta || {};
+  vault.meta = rest;
+  await save();
+  toast('Face ID désactivé');
+  alert('Face ID est désactivé dans l\'appli.\n\nPour supprimer aussi la clé d\'accès de l\'iPhone : Réglages → Mots de passe → « Booth Planner ».');
   render();
 }
 
@@ -620,6 +956,10 @@ const ICON = {
   key: '<svg viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M16 7l2.5 2.5M14 9l2 2"/></svg>',
   backspace: '<svg viewBox="0 0 24 24"><path d="M21 5H9l-6 7 6 7h12a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1z"/><path d="M17 9l-6 6M11 9l6 6"/></svg>',
   doc: '<svg viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h6"/></svg>',
+  faceid: '<svg viewBox="0 0 24 24"><path d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2M9 9v1.5M15 9v1.5M12 9v4h-1M9.5 15.5c1.4 1 3.6 1 5 0"/></svg>',
+  tag: '<svg viewBox="0 0 24 24"><path d="M20.6 13.4L13.4 20.6a2 2 0 0 1-2.8 0L3 13V3h10l7.6 7.6a2 2 0 0 1 0 2.8z"/><circle cx="7.5" cy="7.5" r="1.5"/></svg>',
+  shield: '<svg viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 4.5-3.4 8.3-8 9-4.6-.7-8-4.5-8-9V6z"/><path d="M8.5 12l2.5 2.5 4.5-5"/></svg>',
+  van: '<svg viewBox="0 0 24 24"><path d="M2 7h11v9H2zM13 10h4l4 3.5V16h-8z"/><circle cx="6" cy="17.5" r="1.8"/><circle cx="17" cy="17.5" r="1.8"/></svg>',
 };
 
 /* ---------------- Rendering: tabs ---------------- */
@@ -687,7 +1027,8 @@ function renderCalendar() {
   const pending = inMonth.filter((r) => r.status === 'pending');
   const revenue = booked.filter((r) => r.start >= mStart).reduce((s, r) => s + (Number(r.price) || 0), 0);
 
-  const upcoming = sortByDate(state.reservations.filter((r) => inView(r) && endOf(r) >= today)).slice(0, 4);
+  const week = weekBlock(today);
+  const upcoming = sortByDate(state.reservations.filter((r) => inView(r) && endOf(r) >= today && !week.ids.has(r.id))).slice(0, 4);
   const calInfo = state.cal === 'all' ? null : CALENDARS[state.cal];
 
   let legend2 = '';
@@ -712,6 +1053,8 @@ function renderCalendar() {
 
     ${calSwitchHTML()}
 
+    ${alertsHTML()}
+
     <div class="stats">
       <div class="stat booked"><div class="v">${booked.length}</div><div class="l">${bookedWord()}</div></div>
       <div class="stat pending"><div class="v">${pending.length}</div><div class="l">En attente</div></div>
@@ -729,10 +1072,12 @@ function renderCalendar() {
       ${legend2}
     </section>
 
-    <h2 class="section-title">${calInfo ? calInfo.upcoming : 'Prochaines prestations'}</h2>
+    ${week.html}
+
+    <h2 class="section-title">${week.html ? 'Et ensuite' : (calInfo ? calInfo.upcoming : 'Prochaines prestations')}</h2>
     ${upcoming.length
     ? upcoming.map((r) => cardHTML(r)).join('')
-    : emptyHTML(calInfo ? calInfo.icon : '📸', calInfo ? calInfo.none : 'Aucune prestation à venir', 'Touchez une date du calendrier pour ajouter une réservation.')}
+    : week.html ? '' : emptyHTML(calInfo ? calInfo.icon : '📸', calInfo ? calInfo.none : 'Aucune prestation à venir', 'Touchez une date du calendrier pour ajouter une réservation.')}
     ${renderFab()}
   `;
 
@@ -747,6 +1092,56 @@ function renderCalendar() {
     if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.5) shiftMonth(dx < 0 ? 1 : -1);
     sx = null;
   });
+}
+
+// Bandeaux d'alerte : appli non protégée, sauvegarde trop ancienne
+function alertsHTML() {
+  if (!state.reservations.length) return '';
+  let html = '';
+  if (!hasVault()) {
+    html += `<button class="alert danger" data-act="lock-on">${ICON.unlock}<span><b>Appli non protégée</b><small>Activez le code : vos données seront chiffrées</small></span></button>`;
+  }
+  const age = backupAge();
+  if (age === null || age >= BACKUP_REMIND_DAYS) {
+    html += `<button class="alert" data-act="export">${ICON.upload}<span><b>Dernière sauvegarde : ${ageLabel(age)}</b><small>Vos données ne vivent que sur cet iPhone. Touchez pour sauvegarder.</small></span></button>`;
+  }
+  return html;
+}
+
+// « Ce week-end » / « Cette semaine » : d'aujourd'hui jusqu'à dimanche
+function weekBlock(today) {
+  const wd = (parseKey(today).getDay() + 6) % 7; // lundi = 0
+  const end = addDays(today, 6 - wd);
+  const list = sortByDate(state.reservations.filter((r) => inView(r) && r.start <= end && endOf(r) >= today));
+  if (!list.length) return { html: '', ids: new Set() };
+  const weekend = list.every((r) => (parseKey(r.start < today ? today : r.start).getDay() + 6) % 7 >= 4);
+  return {
+    ids: new Set(list.map((r) => r.id)),
+    html: `<h2 class="section-title">${ICON.van}${weekend ? 'Ce week-end' : 'Cette semaine'}</h2>${list.map((r) => jjCardHTML(r)).join('')}`,
+  };
+}
+
+function gearProgress(r) {
+  const items = gearFor(r);
+  return { done: items.filter(([k]) => (r.gear || {})[k]).length, total: items.length };
+}
+
+function jjCardHTML(r) {
+  const st = STATUS[r.status] || STATUS.pending;
+  const g = gearProgress(r);
+  const sub = [[r.timeStart, r.timeEnd].filter(Boolean).join('–'), r.location].filter(Boolean).join(' · ') || fmt.weekday(r.start);
+  const icon = state.cal === 'all' ? `<span class="cal-ic">${CALENDARS[calOf(r)].icon}</span>` : '';
+  return `<button class="card jj" data-jourj="${esc(r.id)}">
+    <div class="datebox ${st.cls}"><span class="d">${parseKey(r.start).getDate()}</span><span class="m">${esc(fmt.monthShort(r.start))}</span></div>
+    <div class="main">
+      <div class="name">${icon}${esc(displayName(r))}</div>
+      <div class="sub">${esc(sub)}</div>
+    </div>
+    <div class="right">
+      <span class="badge ${r.status === 'pending' ? 'pending' : 'count'}">${esc(r.status === 'pending' ? statusLabel(r) : countdown(r.start) || 'En cours')}</span>
+      <div class="gear-mini ${g.done === g.total ? 'ok' : ''}">🧰 ${g.done}/${g.total}</div>
+    </div>
+  </button>`;
 }
 
 function shiftMonth(n) {
@@ -990,23 +1385,22 @@ function renderSettings() {
   const nBooth = state.reservations.length - nWedding;
   const standalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone;
   const locked = !!vault.key;
-  const security = locked ? `
-      <button class="setting-row" data-act="lock-now">
-        <span class="ic" style="background:#1d1d1f">${ICON.lock}</span>
-        <span class="t">Verrouiller maintenant<small>Se verrouille aussi seule après 1 min hors de l'appli</small></span>
-      </button>
-      <button class="setting-row" data-act="lock-change">
-        <span class="ic" style="background:#8e8e93">${ICON.key}</span>
-        <span class="t">Changer le code</span>
-      </button>
-      <button class="setting-row danger" data-act="lock-off">
-        <span class="ic" style="background:#ff3b30">${ICON.unlock}</span>
-        <span class="t">Désactiver le verrouillage</span>
-      </button>` : `
-      <button class="setting-row" data-act="lock-on">
-        <span class="ic" style="background:#1d1d1f">${ICON.lock}</span>
-        <span class="t">Protéger l'appli par un code<small>Code à ${CODE_LENGTH} chiffres · données chiffrées sur l'iPhone</small></span>
+  const bio = hasBio();
+  const age = backupAge();
+  const row = (act, color, icon, title, small = '', cls = '') => `
+      <button class="setting-row ${cls}" data-act="${act}">
+        <span class="ic" style="background:${color}">${icon}</span>
+        <span class="t">${title}${small ? `<small>${small}</small>` : ''}</span>
       </button>`;
+  const security = locked
+    ? row('lock-now', '#1d1d1f', ICON.lock, 'Verrouiller maintenant', 'Automatique après 1 min hors de l\'appli ou 5 min sans y toucher')
+      + (bio
+        ? row('bio-off', '#30b158', ICON.faceid, 'Face ID activé', 'Touchez pour le désactiver')
+        : row('bio-on', '#30b158', ICON.faceid, 'Déverrouiller avec Face ID', 'Plus rapide, aussi sûr : la clé reste dans la puce de l\'iPhone'))
+      + row('lock-change', '#8e8e93', ICON.key, 'Changer le code')
+      + row('lock-off', '#ff3b30', ICON.unlock, 'Désactiver le verrouillage', '', 'danger')
+    : row('lock-on', '#1d1d1f', ICON.lock, 'Protéger l\'appli par un code', `Code à ${CODE_LENGTH} chiffres · données chiffrées · Face ID ensuite`);
+  const check = (ok, label, value) => `<div class="row"><span class="k">${ok ? '✅' : '⚠️'} ${label}</span><span class="v">${esc(value)}</span></div>`;
 
   view.innerHTML = `
     <header class="header"><div><div class="eyebrow">Booth Planner</div><h1 class="title">Réglages</h1></div></header>
@@ -1020,36 +1414,32 @@ function renderSettings() {
     <div class="group-title">Entreprise</div>
     <div class="group">
       <div class="field"><label for="company">Nom</label><input id="company" value="${esc(state.settings.company)}" placeholder="Mon Photobooth"></div>
+      ${row('pricing', '#ff9500', ICON.tag, 'Grille tarifaire', 'Forfaits photos et déplacement : le prix se calcule tout seul')}
     </div>
 
     <div class="group-title">Sécurité</div>
+    <div class="group security-check">
+      ${check(locked, 'Code de verrouillage', locked ? 'Activé' : 'Désactivé')}
+      ${locked ? check(bio, 'Face ID', bio ? 'Activé' : 'Non activé') : ''}
+      ${check(age !== null && age < BACKUP_REMIND_DAYS, 'Dernière sauvegarde', ageLabel(age))}
+      ${check(true, 'Sauvegardes', 'Chiffrées par mot de passe')}
+    </div>
     <div class="group">${security}
     </div>
     <p class="hint">${locked
-    ? '🔐 Vos réservations sont chiffrées sur cet iPhone, et vos sauvegardes aussi. Sans le code, elles sont illisibles : ne l\'oubliez pas.'
+    ? '🔐 Vos réservations sont chiffrées (AES-256) sur cet iPhone. Sans le code ou votre visage, elles sont illisibles.'
     : 'Conseillé : sans code, toute personne qui a votre iPhone déverrouillé en main peut ouvrir l\'appli.'}
-    Booth Planner n'a ni compte, ni serveur, ni espace « admin » en ligne : rien n'est envoyé sur Internet.</p>
+    Booth Planner n'a ni compte, ni serveur, ni espace « admin » en ligne : rien n'est envoyé sur Internet, il n'y a donc rien à pirater à distance.</p>
 
-    <div class="group-title">Sauvegarde</div>
+    <div class="group-title">Sauvegarde et exports</div>
     <div class="group">
-      <button class="setting-row" data-act="export">
-        <span class="ic" style="background:#6c5ce7">${ICON.upload}</span>
-        <span class="t">Exporter une sauvegarde<small>${locked ? 'Fichier chiffré avec votre code' : 'Fichier .json à garder dans Fichiers / iCloud'}</small></span>
-      </button>
-      <button class="setting-row" data-act="import">
-        <span class="ic" style="background:#0a84ff">${ICON.download}</span>
-        <span class="t">Restaurer une sauvegarde<small>Remplace les données actuelles</small></span>
-      </button>
-      <button class="setting-row" data-act="csv">
-        <span class="ic" style="background:#30b158">${ICON.table}</span>
-        <span class="t">Exporter en tableau (CSV)<small>Pour Excel / Numbers / compta${locked ? ' · fichier non chiffré' : ''}</small></span>
-      </button>
-      <button class="setting-row danger" data-act="wipe">
-        <span class="ic" style="background:#ff3b30">${ICON.trash}</span>
-        <span class="t">Tout effacer</span>
-      </button>
+      ${row('export', '#6c5ce7', ICON.upload, 'Exporter une sauvegarde', `Chiffrée par mot de passe · dernière : ${ageLabel(age)}`)}
+      ${row('import', '#0a84ff', ICON.download, 'Restaurer ou ajouter une sauvegarde', 'Ajoute les réservations du fichier, ou remplace tout')}
+      ${row('ics-all', '#ff2d55', ICON.cal, 'Envoyer au calendrier de l\'iPhone', 'Toutes les dates en une fois')}
+      ${row('csv', '#30b158', ICON.table, 'Exporter en tableau (CSV)', `Pour Excel / Numbers / compta${locked ? ' · fichier non chiffré' : ''}`)}
+      ${row('wipe', '#ff3b30', ICON.trash, 'Tout effacer', '', 'danger')}
     </div>
-    <p class="hint">Vos données (les deux calendriers) sont enregistrées uniquement sur cet iPhone, dans l'application. Pensez à exporter une sauvegarde de temps en temps.</p>
+    <p class="hint">Vos données (les deux calendriers) sont enregistrées uniquement sur cet iPhone. Un rappel apparaît si la dernière sauvegarde a plus de ${BACKUP_REMIND_DAYS} jours.</p>
 
     ${standalone ? '' : `
     <div class="group-title">Installer sur l'iPhone</div>
@@ -1058,7 +1448,7 @@ function renderSettings() {
 3. Choisissez <b>« Sur l'écran d'accueil »</b>.
 L'appli s'ouvrira alors en plein écran, comme une app de l'App Store, même sans connexion.</div></div>`}
 
-    <div class="brand"><img src="icons/icon-192.png" alt="">Booth Planner · v3.1</div>
+    <div class="brand"><img src="icons/icon-192.png" alt="">Booth Planner · v4.0</div>
     <input type="file" id="importFile" accept="application/json,.json" hidden>
   `;
 
@@ -1069,11 +1459,59 @@ L'appli s'ouvrira alors en plein écran, comme une app de l'App Store, même san
   document.getElementById('importFile').addEventListener('change', importBackup);
 }
 
+function openPricing() {
+  const body = () => {
+    const p = pricing();
+    const bounds = ['0 à 20 km', '21 à 40 km', '41 à 50 km', '51 à 70 km'];
+    return `
+      <p class="hint" style="margin-top:0">Prix TTC utilisés pour calculer automatiquement le prix d'une réservation (forfait + déplacement).</p>
+      <div class="group-title">Forfaits photos</div>
+      <div class="group">
+        ${PACK_SIZES.map((n) => `<div class="field"><label for="pk-${n}">${n} photos</label><input id="pk-${n}" data-pack="${n}" type="number" inputmode="decimal" min="0" step="1" value="${p.packs[n]}"><span class="suffix">€</span></div>`).join('')}
+        <div class="field"><label>700 et +</label><span class="v-muted">Sur devis</span></div>
+      </div>
+      <div class="group-title">Déplacement (trajet aller)</div>
+      <div class="group">
+        ${bounds.map((l, i) => `<div class="field"><label for="tr-${i}">${l}</label><input id="tr-${i}" data-travel="${i}" type="number" inputmode="decimal" min="0" step="1" value="${p.travel[i]}"><span class="suffix">€</span></div>`).join('')}
+        <div class="field"><label>Plus de 70 km</label><span class="v-muted">Sur devis</span></div>
+      </div>
+      <button class="btn secondary" id="pricingReset">Revenir à la grille 2026</button>`;
+  };
+  openSheet({
+    title: 'Grille tarifaire',
+    right: '<button class="txt-btn r" data-close>OK</button>',
+    body: body(),
+    full: true,
+    onMount(sheet) {
+      const bodyEl = sheet.querySelector('.sheet-body');
+      bodyEl.addEventListener('change', (e) => {
+        const inp = e.target;
+        const p = JSON.parse(JSON.stringify(pricing()));
+        if (inp.dataset.pack) p.packs[inp.dataset.pack] = inp.value;
+        else if (inp.dataset.travel) p.travel[Number(inp.dataset.travel)] = inp.value;
+        else return;
+        state.settings.pricing = cleanPricing(p);
+        inp.value = inp.dataset.pack ? state.settings.pricing.packs[inp.dataset.pack] : state.settings.pricing.travel[Number(inp.dataset.travel)];
+        save();
+        toast('Tarif enregistré');
+      });
+      bodyEl.addEventListener('click', (e) => {
+        if (!e.target.closest('#pricingReset')) return;
+        if (!confirm('Remettre les tarifs de la grille 2026 ?')) return;
+        delete state.settings.pricing;
+        save();
+        bodyEl.innerHTML = body();
+        toast('Grille 2026 rétablie');
+      });
+    },
+  });
+}
+
 /* ---------------- Sheets (panneaux) ---------------- */
 
 const sheets = [];
 
-function openSheet({ title = '', left = '', right = '', body = '', full = false, onMount }) {
+function openSheet({ title = '', left = '', right = '', body = '', full = false, onMount, onClose }) {
   const backdrop = document.createElement('div');
   backdrop.className = 'backdrop';
   const sheet = document.createElement('section');
@@ -1090,7 +1528,7 @@ function openSheet({ title = '', left = '', right = '', body = '', full = false,
     </div>
     <div class="sheet-body">${body}</div>`;
   document.body.append(backdrop, sheet);
-  const entry = { sheet, backdrop };
+  const entry = { sheet, backdrop, onClose };
   sheets.push(entry);
 
   requestAnimationFrame(() => { backdrop.classList.add('show'); sheet.classList.add('show'); });
@@ -1120,6 +1558,7 @@ function closeSheet(entry) {
   const i = sheets.indexOf(entry);
   if (i === -1) return;
   sheets.splice(i, 1);
+  if (entry.onClose) entry.onClose();
   entry.sheet.classList.remove('show');
   entry.backdrop.classList.remove('show');
   setTimeout(() => { entry.sheet.remove(); entry.backdrop.remove(); }, 340);
@@ -1266,7 +1705,9 @@ function detailHTML(r) {
     ['Invités', esc(r.guests)],
   ])}
       ${group('Prestation', [
+    ['Forfait', esc(photosLabel(r))],
     ['Formule', esc(r.package)],
+    ['Déplacement', esc(travelLabel(r))],
     ['Thème', esc(r.theme)],
     ['Texte photo', esc(r.templateText)],
   ], '', opts.length ? `<div class="chips in-group">${opts.map((o) => `<span class="chip on">${esc(o)}</span>`).join('')}</div>` : '')}
@@ -1285,7 +1726,9 @@ function detailHTML(r) {
     ['Date', esc(rangeLabel(r))],
     ['Horaires', esc(time)],
     ['Lieu', esc(r.location)],
+    ['Forfait', esc(photosLabel(r))],
     ['Formule', esc(r.package)],
+    ['Déplacement', esc(travelLabel(r))],
     ['Invités', esc(r.guests)],
   ], 'Aucun détail')}
       ${group('Client', [
@@ -1324,6 +1767,7 @@ function detailHTML(r) {
 
     ${r.notes ? `<div class="group-title">Notes</div><div class="group"><div class="notes">${esc(r.notes)}</div></div>` : ''}
 
+    ${endOf(r) >= todayKey() ? `<button class="btn secondary" data-jourj="${esc(r.id)}">${ICON.van} Fiche Jour J (préparation)</button>` : ''}
     <button class="btn secondary" data-contract="${esc(r.id)}">${ICON.doc} Copier pour le contrat (Mac)</button>
     <button class="btn secondary" data-ics="${esc(r.id)}">${ICON.cal} Ajouter à mon calendrier</button>
     <button class="btn danger" data-delete="${esc(r.id)}">${ICON.trash} Supprimer (remettre libre)</button>
@@ -1340,6 +1784,101 @@ function openDetail(id) {
     body: detailHTML(r),
     full: true,
   });
+}
+
+/* ---------- Fiche Jour J ---------- */
+
+// Tout ce qu'il faut le jour de la prestation, sur un seul écran
+function jourJHTML(r) {
+  const wed = isWedding(r);
+  const name = displayName(r);
+  const tel = telHref(r.phone);
+  const place = wed ? [r.location, r.venueAddress].filter(Boolean).join(', ') : (r.location || r.address || '');
+  const time = [r.timeStart, r.timeEnd].filter(Boolean).join(' – ');
+  const price = Number(r.price) || 0;
+  const due = Math.max(0, price - (Number(r.deposit) || 0));
+  const cd = countdown(r.start) || 'En cours';
+  const g = gearProgress(r);
+  const rows = (items) => items.filter(([, v]) => v).map(([k, v, cls]) => `<div class="row"><span class="k">${k}</span><span class="v ${cls || ''}">${v}</span></div>`).join('');
+  const link = (scheme, value, shown) => (value ? `<a href="${scheme}:${esc(value)}">${esc(shown)}</a>` : '');
+  const opts = r.options || [];
+  const sur = rows([
+    ['Horaires', esc(time)],
+    ['Lieu', esc(r.location)],
+    ['Adresse', esc(wed ? r.venueAddress : (r.location ? '' : r.address))],
+    ['Invités', esc(r.guests)],
+    ['Contact', link('tel', tel, r.phone)],
+    ['Organisateur', esc(r.planner)],
+    ['Tél. orga.', link('tel', telHref(r.plannerPhone), r.plannerPhone)],
+  ]);
+  const presta = rows([
+    ['Forfait', esc(photosLabel(r))],
+    ['Formule', esc(r.package)],
+    ['Type', wed ? '' : esc(r.eventType)],
+    ['Texte photo', esc(r.templateText)],
+    ['Thème', esc(r.theme)],
+  ]);
+  return `
+    <div class="jj-hero ${r.status}">
+      <div class="jj-when">${ICON.van}${esc(cd)}${time ? ` · ${esc(time)}` : ''}</div>
+      <h3>${CALENDARS[calOf(r)].icon} ${esc(name)}</h3>
+      <p>${esc(rangeLabel(r))}</p>
+      ${r.status === 'pending' ? `<span class="badge pending">${esc(statusLabel(r))}</span>` : ''}
+    </div>
+
+    <div class="actions">
+      <a class="action ${place ? '' : 'disabled'}" href="https://maps.apple.com/?q=${encodeURIComponent(place)}" target="_blank" rel="noopener">${ICON.map}Y aller</a>
+      <a class="action ${tel ? '' : 'disabled'}" href="tel:${esc(tel)}">${ICON.phone}Appeler</a>
+      <a class="action ${tel ? '' : 'disabled'}" href="sms:${esc(tel)}">${ICON.msg}Message</a>
+      <a class="action ${r.email ? '' : 'disabled'}" href="mailto:${esc(r.email || '')}">${ICON.mail}Email</a>
+    </div>
+
+    ${price ? `<div class="jj-due ${due ? '' : 'paid'}"><span>${due ? 'À encaisser' : 'Tout est réglé'}</span><b>${due ? fmt.money(due) : '✓'}</b>${due && r.deposit ? `<small>Acompte de ${fmt.money(r.deposit)} déjà reçu sur ${fmt.money(price)}</small>` : ''}</div>` : ''}
+
+    <div class="group-title">Sur place</div>
+    <div class="group">${sur || '<div class="row"><span class="k">Aucun détail</span></div>'}</div>
+
+    ${presta || opts.length ? `<div class="group-title">Prestation</div><div class="group">${presta}${opts.length ? `<div class="chips in-group">${opts.map((o) => `<span class="chip on">${esc(o)}</span>`).join('')}</div>` : ''}</div>` : ''}
+
+    <div class="group-title">Matériel · ${g.done}/${g.total}</div>
+    <div class="group">
+      <div class="progress top"><i style="width:${Math.round((g.done / g.total) * 100)}%"></i></div>
+      ${gearFor(r).map(([k, l]) => `<button class="row step acc ${(r.gear || {})[k] ? 'done' : ''}" data-gear="${esc(r.id)}|${k}"><span class="tick">${ICON.check}</span><span>${esc(l)}</span></button>`).join('')}
+    </div>
+    ${g.done === g.total ? '<p class="hint" style="text-align:center">✅ Tout est chargé. Bonne prestation !</p>' : ''}
+
+    ${r.notes ? `<div class="group-title">Notes</div><div class="group"><div class="notes">${esc(r.notes)}</div></div>` : ''}
+
+    <button class="btn secondary" data-open="${esc(r.id)}">${ICON.doc} Fiche complète</button>
+  `;
+}
+
+function openJourJ(id) {
+  const r = byId(id);
+  if (!r) return;
+  haptic();
+  openSheet({
+    title: 'Jour J',
+    right: '<button class="txt-btn r" data-close>OK</button>',
+    body: jourJHTML(r),
+    full: true,
+  });
+}
+
+function toggleGear(btn, value) {
+  const [id, key] = value.split('|');
+  const r = byId(id);
+  if (!r || !GEAR_ITEMS.some(([k]) => k === key)) return;
+  r.gear = { ...(r.gear || {}), [key]: !(r.gear || {})[key] };
+  if (!r.gear[key]) delete r.gear[key];
+  r.updatedAt = new Date().toISOString();
+  save();
+  haptic();
+  const body = btn.closest('.sheet-body');
+  const scroll = body.scrollTop;
+  body.innerHTML = jourJHTML(r);
+  body.scrollTop = scroll;
+  if (state.tab === 'calendar') render(); // compteur 🧰 de la carte
 }
 
 // Coche / décoche une étape du suivi d'un mariage directement depuis la fiche
@@ -1462,9 +2001,19 @@ function formHTML(r, allClients, existing) {
       ${field('Invités', 'guests', 'type="number" inputmode="numeric" placeholder="0"')}
     </div>`;
 
+  const packs = pricing().packs;
   const tarif = `
     <div class="group-title">Tarif</div>
     <div class="group">
+      <div class="field"><label for="f-photos">Forfait</label>
+        <select id="f-photos" name="photos">
+          <option value="">Choisir…</option>
+          ${PACK_SIZES.map((n) => `<option value="${n}" ${String(r.photos) === String(n) ? 'selected' : ''}>${n} photos · ${fmt.money(packs[n])}</option>`).join('')}
+          <option value="devis" ${r.photos === 'devis' ? 'selected' : ''}>700 photos et + · sur devis</option>
+        </select>
+      </div>
+      ${field('Distance km', 'km', 'type="number" inputmode="decimal" min="0" max="9999" step="any" placeholder="Trajet aller (0–20 km offerts)"')}
+      <div class="quote" id="quoteLine"></div>
       ${field('Prix total €', 'price', 'type="number" inputmode="decimal" step="0.01" placeholder="0"')}
       ${field('Acompte €', 'deposit', 'type="number" inputmode="decimal" step="0.01" placeholder="0"')}
     </div>`;
@@ -1627,6 +2176,35 @@ function openForm({ id, date, status, stage, cal, prefill } = {}) {
         form.elements.end.addEventListener('change', checkOverlap);
         checkOverlap();
 
+        // Prix calculé avec la grille tarifaire. Il se met à jour tout seul
+        // tant qu'il n'a pas été modifié à la main.
+        const qLine = sheet.querySelector('#quoteLine');
+        const priceEl = form.elements.price;
+        const auto = quote(draft);
+        let lastAuto = auto.total !== null && auto.total !== undefined && Number(draft.price) === auto.total ? auto.total : null;
+        const refreshQuote = (apply) => {
+          const photos = form.elements.photos.value;
+          const q = quote({ photos, km: form.elements.km.value });
+          if (q.none) { qLine.innerHTML = ''; return; }
+          if (q.total !== null && (apply || priceEl.value === '' || Number(priceEl.value) === lastAuto)) {
+            priceEl.value = q.total;
+            lastAuto = q.total;
+          }
+          const pkg = form.elements.package;
+          const label = photosLabel({ photos });
+          if (pkg && label && (!pkg.value.trim() || /^\d+ photos( et \+)?$/.test(pkg.value.trim()))) pkg.value = label;
+          const travel = q.travel === null ? 'déplacement sur devis' : q.travel ? `déplacement ${fmt.money(q.travel)}` : 'déplacement offert';
+          const applied = q.total !== null && Number(priceEl.value) === q.total;
+          qLine.innerHTML = q.total === null
+            ? `<span>📋 ${esc(q.notes.join(' · '))}</span>`
+            : `<span>Grille : ${fmt.money(q.pack)} + ${travel} = <b>${fmt.money(q.total)}</b></span>${applied ? '<em>✓ appliqué</em>' : '<button type="button" class="mini-btn" data-apply>Appliquer</button>'}`;
+        };
+        form.elements.photos.addEventListener('change', () => refreshQuote(false));
+        form.elements.km.addEventListener('input', () => refreshQuote(false));
+        priceEl.addEventListener('input', () => refreshQuote(false));
+        qLine.addEventListener('click', (e) => { if (e.target.closest('[data-apply]')) { refreshQuote(true); haptic(); } });
+        refreshQuote(false);
+
         // Remplissage automatique des coordonnées d'un client existant
         if (form.elements.clientName) {
           form.elements.clientName.addEventListener('change', () => {
@@ -1670,32 +2248,57 @@ function confirmReservation(id) {
   toast('Location confirmée ✓');
 }
 
+// Résout true si le fichier a été partagé / téléchargé, false si annulé
 async function shareOrDownload(filename, content, type) {
   const blob = new Blob([content], { type });
   try {
     const file = new File([blob], filename, { type });
     if (navigator.canShare && navigator.canShare({ files: [file] })) {
       await navigator.share({ files: [file], title: filename });
-      return;
+      return true;
     }
   } catch (e) {
-    if (e && e.name === 'AbortError') return;
+    if (e && e.name === 'AbortError') return false;
   }
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url; a.download = filename;
   document.body.append(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 4000);
+  return true;
+}
+
+// Fichier prêt, partagé par un nouveau toucher (iOS l'exige après un calcul
+// ou après la saisie du code).
+function offerFile({ title, icon = '📄', text, filename, content, type, onDone }) {
+  openSheet({
+    title,
+    right: '<button class="txt-btn r" data-close>OK</button>',
+    body: `<div class="day-hero"><div class="dnum">${icon}</div><p class="hint">${text}</p></div>
+      <button class="btn" id="shareFile">${ICON.upload} Enregistrer / partager le fichier</button>`,
+    onMount(sheet, entry) {
+      sheet.querySelector('#shareFile').addEventListener('click', async () => {
+        if (await shareOrDownload(filename, content, type)) {
+          if (onDone) onDone();
+          closeSheet(entry);
+        }
+      });
+    },
+  });
+}
+
+// Export de données en clair : code ou Face ID redemandé si l'appli est protégée
+async function guardedExport({ title, icon, text, filename, build, type }) {
+  if (!hasVault()) { shareOrDownload(filename, build(), type); return; }
+  if (!(await reauth(title))) return;
+  offerFile({ title, icon, text, filename, content: build(), type });
 }
 
 function icsEscape(s) { return String(s || '').replace(/\r/g, '').replace(/\\/g, '\\\\').replace(/\n/g, '\\n').replace(/[,;]/g, (c) => `\\${c}`); }
 
-function exportIcs(id) {
-  const r = byId(id);
-  if (!r) return;
+function icsEvent(r, stamp) {
   const wed = isWedding(r);
   const d = (k) => k.replace(/-/g, '');
-  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+/, '');
   let dtStart; let dtEnd;
   if (r.timeStart && (!r.end || r.end === r.start)) {
     const endTime = r.timeEnd || r.timeStart;
@@ -1717,21 +2320,76 @@ function exportIcs(id) {
     r.email && `Email : ${r.email}`,
     wed && r.planner && `Organisateur : ${r.planner}${r.plannerPhone ? ` (${r.plannerPhone})` : ''}`,
     r.guests && `Invités : ${r.guests}`,
+    r.photos && `Forfait : ${photosLabel(r)}`,
     r.package && `Formule : ${r.package}`,
     wed && (r.options || []).length && `Options : ${r.options.join(', ')}`,
     wed && r.templateText && `Texte photo : ${r.templateText}`,
     r.price && `Prix : ${fmt.money(r.price)}`,
     r.notes,
   ].filter(Boolean).join('\n');
-  const ics = [
-    'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Booth Planner//FR', 'CALSCALE:GREGORIAN', 'BEGIN:VEVENT',
-    `UID:${r.id}@boothplanner`, `DTSTAMP:${stamp}`, dtStart, dtEnd,
+  return [
+    'BEGIN:VEVENT', `UID:${r.id}@boothplanner`, `DTSTAMP:${stamp}`, dtStart, dtEnd,
     `SUMMARY:${icsEscape(summary)}`,
     location ? `LOCATION:${icsEscape(location)}` : '',
     `DESCRIPTION:${icsEscape(desc)}`,
-    'END:VEVENT', 'END:VCALENDAR',
-  ].filter(Boolean).join('\r\n');
-  shareOrDownload(`${wed ? 'mariage' : 'photobooth'}-${r.start}.ics`, ics, 'text/calendar');
+    'END:VEVENT',
+  ].filter(Boolean);
+}
+
+function icsDoc(list) {
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+/, '');
+  return ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Booth Planner//FR', 'CALSCALE:GREGORIAN',
+    'X-WR-CALNAME:Booth Planner', ...list.flatMap((r) => icsEvent(r, stamp)), 'END:VCALENDAR'].join('\r\n');
+}
+
+function exportIcs(id) {
+  const r = byId(id);
+  if (!r) return;
+  shareOrDownload(`${isWedding(r) ? 'mariage' : 'photobooth'}-${r.start}.ics`, icsDoc([r]), 'text/calendar');
+}
+
+// Tout le planning en un seul fichier .ics (l'iPhone propose « Tout ajouter »)
+async function openIcsExport() {
+  if (hasVault() && !(await reauth('Envoyer au calendrier'))) return;
+  const opt = { cal: state.cal, pending: true, past: false };
+  const pick = () => sortByDate(state.reservations.filter((r) => (opt.cal === 'all' || calOf(r) === opt.cal)
+    && (opt.pending || r.status === 'booked') && (opt.past || endOf(r) >= todayKey())));
+  const body = () => {
+    const n = pick().length;
+    return `
+      <div class="day-hero"><div class="dnum">🗓️</div>
+        <p class="hint">Crée un fichier avec toutes vos dates. Ouvrez-le : l'iPhone propose de <b>tout ajouter</b> à l'app Calendrier.</p></div>
+      <div class="segmented" id="icsCal">
+        ${[['all', 'Tous'], ['booth', '📸 Photobooth'], ['wedding', '💍 Mariages']].map(([v, l]) => `<button data-v="${v}" class="${opt.cal === v ? 'on' : ''}">${l}</button>`).join('')}
+      </div>
+      <div class="group">
+        <button class="row step acc ${opt.pending ? 'done' : ''}" data-opt="pending"><span class="tick">${ICON.check}</span><span>Inclure les demandes en attente</span></button>
+        <button class="row step acc ${opt.past ? 'done' : ''}" data-opt="past"><span class="tick">${ICON.check}</span><span>Inclure les dates passées</span></button>
+      </div>
+      <button class="btn" id="icsGo" ${n ? '' : 'disabled'}>${ICON.cal} Créer le fichier (${n} date${n > 1 ? 's' : ''})</button>
+      <p class="hint">Astuce : avant de réimporter plus tard, supprimez les anciens événements « Booth Planner » du Calendrier pour éviter les doublons.</p>`;
+  };
+  openSheet({
+    title: 'Calendrier de l\'iPhone',
+    right: '<button class="txt-btn r" data-close>OK</button>',
+    body: body(),
+    onMount(sheet, entry) {
+      const el = sheet.querySelector('.sheet-body');
+      el.addEventListener('click', async (e) => {
+        const seg = e.target.closest('#icsCal button');
+        const o = e.target.closest('[data-opt]');
+        if (seg) opt.cal = seg.dataset.v;
+        else if (o) opt[o.dataset.opt] = !opt[o.dataset.opt];
+        else if (e.target.closest('#icsGo')) {
+          const list = pick();
+          if (list.length && await shareOrDownload(`booth-planner-planning-${todayKey()}.ics`, icsDoc(list), 'text/calendar')) closeSheet(entry);
+          return;
+        } else return;
+        haptic();
+        el.innerHTML = body();
+      });
+    },
+  });
 }
 
 // Copie la réservation dans le presse-papiers : grâce au presse-papiers
@@ -1755,34 +2413,103 @@ function copyForContract(id) {
   else fallback();
 }
 
+// Demande un mot de passe dans un panneau. Résout avec le mot de passe
+// accepté par `validate`, ou null si annulé.
+function askPassword({ title, intro, create = false, validate }) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v) => { if (!done) { done = true; resolve(v); } };
+    openSheet({
+      title,
+      left: '<button class="txt-btn" data-close>Annuler</button>',
+      body: `
+        <form id="pwForm" class="pw-form" autocomplete="on">
+          <div class="day-hero"><div class="dnum">🔐</div><p class="hint">${intro}</p></div>
+          <input class="sr-only" type="text" name="username" autocomplete="username" value="Sauvegarde Booth Planner" readonly tabindex="-1" aria-hidden="true">
+          <div class="group">
+            <div class="field"><label for="pw1">Mot de passe</label><input id="pw1" name="pw" type="password" autocomplete="${create ? 'new-password' : 'current-password'}" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="200" required></div>
+            ${create ? '<div class="field"><label for="pw2">Confirmer</label><input id="pw2" name="pw2" type="password" autocomplete="new-password" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="200" required></div>' : ''}
+          </div>
+          <p class="lock-err pw-err" role="status" aria-live="assertive"></p>
+          <button class="btn" type="submit">${ICON.check} Continuer</button>
+          ${create ? '<p class="hint">10 caractères minimum. L\'iPhone peut en proposer un et le garder dans <b>Mots de passe</b>. Sans lui, la sauvegarde est illisible : gardez-le précieusement.</p>' : ''}
+        </form>`,
+      onClose: () => finish(null),
+      onMount(sheet, entry) {
+        const form = sheet.querySelector('#pwForm');
+        const err = sheet.querySelector('.pw-err');
+        setTimeout(() => form.elements.pw.focus(), 350);
+        form.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const pw = form.elements.pw.value;
+          if (create) {
+            const weak = weakPassword(pw);
+            if (weak) { err.textContent = weak; return; }
+            if (pw !== form.elements.pw2.value) { err.textContent = 'Les deux mots de passe ne correspondent pas'; return; }
+          }
+          err.textContent = 'Vérification…';
+          let msg = null;
+          try { msg = validate ? await validate(pw) : null; } catch (x) { msg = 'Erreur, réessayez'; }
+          if (msg) { err.textContent = msg; haptic(); return; }
+          finish(pw);
+          closeSheet(entry);
+        });
+      },
+    });
+  });
+}
+
+async function sealWithPassword(password, obj) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const key = await deriveKey(password, salt, KDF_ITERATIONS);
+  return { v: 1, kdf: 'PBKDF2-SHA256', iter: KDF_ITERATIONS, salt: toB64(salt), ...(await sealData(key, obj, BACKUP_AAD)) };
+}
+
+// Sauvegarde toujours chiffrée, avec un mot de passe propre aux sauvegardes
 async function exportBackup() {
-  const name = `booth-planner-sauvegarde-${todayKey()}.json`;
-  const payload = { reservations: state.reservations, settings: state.settings };
-  if (!vault.key) {
-    shareOrDownload(name, JSON.stringify({ app: 'booth-planner', version: 2, exportedAt: new Date().toISOString(), ...payload }, null, 2), 'application/json');
-    return;
-  }
-  // Appli verrouillée : la sauvegarde est chiffrée avec le même code
+  if (!cryptoOK()) { toast('Sauvegarde chiffrée indisponible sur cette page'); return; }
+  const pw = await askPassword({
+    title: 'Sauvegarde',
+    intro: 'Choisissez un mot de passe pour chiffrer la sauvegarde. Il vous sera demandé pour la restaurer, sur cet iPhone ou un autre.',
+    create: true,
+  });
+  if (!pw) return;
   let content;
   try {
-    const box = await sealBox(vault.key, vault.salt, vault.iter, payload);
-    content = JSON.stringify({ app: 'booth-planner', version: 3, encrypted: true, exportedAt: new Date().toISOString(), vault: box });
+    const box = await sealWithPassword(pw, { reservations: state.reservations, settings: state.settings });
+    content = JSON.stringify({ app: 'booth-planner', version: 4, encrypted: true, exportedAt: new Date().toISOString(), box });
   } catch (e) {
     toast('⚠️ Échec de la sauvegarde');
     return;
   }
-  // Partage déclenché par un nouveau geste : iOS l'exige après un calcul
-  openSheet({
+  offerFile({
     title: 'Sauvegarde chiffrée',
-    right: '<button class="txt-btn r" data-close>OK</button>',
-    body: `<div class="day-hero"><div class="dnum">🔐</div>
-      <p class="hint">Ce fichier est chiffré avec votre code : sans lui, il est illisible. Gardez-le dans Fichiers ou iCloud Drive.</p></div>
-      <button class="btn" id="shareBackup">${ICON.upload} Enregistrer le fichier</button>`,
-    onMount(sheet) { sheet.querySelector('#shareBackup').addEventListener('click', () => shareOrDownload(name, content, 'application/json')); },
+    icon: '💾',
+    text: 'Fichier chiffré (AES-256) avec votre mot de passe. Gardez-le dans Fichiers ou iCloud Drive.',
+    filename: `booth-planner-sauvegarde-${todayKey()}.json`,
+    content,
+    type: 'application/json',
+    onDone: () => {
+      state.settings.lastBackup = new Date().toISOString();
+      save();
+      render();
+      toast('💾 Sauvegarde enregistrée');
+    },
   });
 }
 
 function exportCsv() {
+  guardedExport({
+    title: 'Exporter en tableau',
+    icon: '📊',
+    text: 'Tableau de toutes vos réservations, à ouvrir dans Numbers ou Excel. Attention : ce fichier n\'est pas chiffré.',
+    filename: `reservations-${todayKey()}.csv`,
+    build: buildCsv,
+    type: 'text/csv',
+  });
+}
+
+function buildCsv() {
   const cols = [
     ['cal', 'Calendrier'], ['start', 'Date début'], ['end', 'Date fin'], ['status', 'Statut'], ['clientName', 'Client'],
     ['partner1', 'Marié(e) 1'], ['partner2', 'Marié(e) 2'], ['company', 'Société'],
@@ -1810,44 +2537,102 @@ function exportCsv() {
   sortByDate(state.reservations).forEach((r) => {
     lines.push(cols.map(([k]) => cell(value(r, k))).join(';'));
   });
-  shareOrDownload(`reservations-${todayKey()}.csv`, '\uFEFF' + lines.join('\r\n'), 'text/csv');
+  return '\uFEFF' + lines.join('\r\n');
 }
 
 function importBackup(e) {
   const file = e.target.files && e.target.files[0];
   e.target.value = '';
   if (!file) return;
-  if (file.size > 5 * 1024 * 1024) { toast('Fichier trop volumineux'); return; }
+  if (file.size > 10 * 1024 * 1024) { toast('Fichier trop volumineux'); return; }
   const reader = new FileReader();
   reader.onload = async () => {
     let data;
     try { data = JSON.parse(reader.result); } catch (err) { toast('Fichier de sauvegarde invalide'); return; }
     if (data && data.encrypted) {
-      const box = data.vault;
-      if (!validBox(box) || !cryptoOK()) { toast('Sauvegarde chiffrée illisible'); return; }
+      if (!cryptoOK()) { toast('Sauvegarde chiffrée illisible ici'); return; }
       let payload = null;
-      const ok = await askCode({
-        title: 'Sauvegarde chiffrée',
-        subtitle: 'Code de l\'appli au moment de la sauvegarde',
-        validate: async (c) => {
-          try { payload = await openBox(await deriveKey(c, fromB64(box.salt), box.iter), box); return null; } catch (x) { return 'Code incorrect'; }
-        },
-      });
+      let ok;
+      if (data.version >= 4 && validBox(data.box)) {
+        const box = data.box;
+        ok = await askPassword({
+          title: 'Sauvegarde chiffrée',
+          intro: 'Mot de passe choisi lors de la sauvegarde',
+          validate: async (pw) => {
+            try { payload = await openData(await deriveKey(pw, fromB64(box.salt), box.iter), box, BACKUP_AAD); return null; } catch (x) { return 'Mot de passe incorrect'; }
+          },
+        });
+      } else if (validBox(data.vault)) { // sauvegardes de la v3, chiffrées avec le code
+        const box = data.vault;
+        ok = await askCode({
+          title: 'Sauvegarde chiffrée',
+          subtitle: 'Code de l\'appli au moment de la sauvegarde',
+          validate: async (c) => {
+            try { payload = await openData(await deriveKey(c, fromB64(box.salt), box.iter), box); return null; } catch (x) { return 'Code incorrect'; }
+          },
+        });
+      } else { toast('Sauvegarde chiffrée illisible'); return; }
       if (!ok) return;
       data = payload;
     }
     const list = Array.isArray(data) ? data : data && data.reservations;
     if (!Array.isArray(list)) { toast('Fichier de sauvegarde invalide'); return; }
-    const valid = cleanList(list);
-    if (!confirm(`Restaurer ${valid.length} réservation(s) ?\nLes données actuelles seront remplacées.`)) return;
-    state.reservations = valid;
-    if (data.settings) state.settings = cleanSettings({ ...state.settings, ...data.settings });
-    state.cal = state.settings.cal;
-    save();
-    render();
-    toast('Sauvegarde restaurée ✓');
+    chooseImport(cleanList(list), Array.isArray(data) ? null : data.settings);
   };
   reader.readAsText(file);
+}
+
+// Ajoute les réservations d'un fichier : les nouvelles sont ajoutées, une
+// fiche déjà présente n'est remplacée que si celle du fichier est plus récente.
+function mergeReservations(incoming) {
+  const res = { added: 0, updated: 0, same: 0 };
+  incoming.forEach((r) => {
+    const i = state.reservations.findIndex((x) => x.id === r.id);
+    if (i >= 0) {
+      if ((r.updatedAt || '') > (state.reservations[i].updatedAt || '')) { state.reservations[i] = r; res.updated += 1; } else res.same += 1;
+      return;
+    }
+    const dup = clientKey(r) && state.reservations.some((x) => calOf(x) === calOf(r) && x.start === r.start && clientKey(x) === clientKey(r));
+    if (dup) { res.same += 1; return; }
+    state.reservations.push(r);
+    res.added += 1;
+  });
+  return res;
+}
+
+function chooseImport(valid, settings) {
+  const n = valid.length;
+  openSheet({
+    title: 'Restaurer',
+    left: '<button class="txt-btn" data-close>Annuler</button>',
+    body: `
+      <div class="day-hero"><div class="dnum">📦</div>
+        <p class="hint">Le fichier contient <b>${n} réservation${n > 1 ? 's' : ''}</b>. Vous en avez <b>${state.reservations.length}</b> dans l'appli.</p></div>
+      <button class="btn" id="impMerge">${ICON.plus} Ajouter à mes réservations</button>
+      <p class="hint">Les nouvelles dates sont ajoutées, les doublons ignorés, et une fiche n'est remplacée que si celle du fichier est plus récente. Rien n'est supprimé.</p>
+      <button class="btn danger" id="impReplace" style="margin-top:22px">${ICON.trash} Tout remplacer par le fichier</button>`,
+    onMount(sheet, entry) {
+      sheet.querySelector('#impMerge').addEventListener('click', () => {
+        const r = mergeReservations(valid);
+        save();
+        closeSheet(entry);
+        render();
+        toast(`✓ ${r.added} ajoutée${r.added > 1 ? 's' : ''} · ${r.updated} mise${r.updated > 1 ? 's' : ''} à jour · ${r.same} déjà là`, 4000);
+      });
+      sheet.querySelector('#impReplace').addEventListener('click', () => {
+        if (!confirm(`Remplacer vos ${state.reservations.length} réservation(s) par les ${n} du fichier ?\nCette action est irréversible.`)) return;
+        const keepBackup = state.settings.lastBackup;
+        state.reservations = valid;
+        if (settings) state.settings = cleanSettings({ ...state.settings, ...settings });
+        if (keepBackup && (!state.settings.lastBackup || keepBackup > state.settings.lastBackup)) state.settings.lastBackup = keepBackup;
+        state.cal = state.settings.cal;
+        save();
+        closeSheet(entry);
+        render();
+        toast('Sauvegarde restaurée ✓');
+      });
+    },
+  });
 }
 
 function openClient(key) {
@@ -1881,7 +2666,7 @@ function openClient(key) {
 
 document.addEventListener('click', (e) => {
   if (isLocked()) return;
-  const t = e.target.closest('[data-tab],[data-act],[data-day],[data-open],[data-new-on],[data-edit],[data-delete],[data-confirm],[data-ics],[data-contract],[data-close],[data-client],[data-new-client],[data-setcal],[data-step],[data-setstage]');
+  const t = e.target.closest('[data-tab],[data-act],[data-day],[data-open],[data-new-on],[data-edit],[data-delete],[data-confirm],[data-ics],[data-contract],[data-close],[data-client],[data-new-client],[data-setcal],[data-step],[data-setstage],[data-jourj],[data-gear]');
   if (!t) return;
   const d = t.dataset;
 
@@ -1889,6 +2674,8 @@ document.addEventListener('click', (e) => {
   if (d.setcal) { setCal(d.setcal); return; }
   if (d.step) { toggleStep(t, d.step); return; }
   if (d.setstage) { setStage(t, d.setstage); return; }
+  if (d.jourj) { openJourJ(d.jourj); return; }
+  if (d.gear) { toggleGear(t, d.gear); return; }
   if (d.day) { openDay(d.day); return; }
   if (d.open) { openDetail(d.open); return; }
   if (d.client) { openClient(d.client); return; }
@@ -1924,16 +2711,26 @@ document.addEventListener('click', (e) => {
     case 'lock-change': changeLockCode(); break;
     case 'lock-off': disableLock(); break;
     case 'lock-now': lockNow(); break;
+    case 'bio-on': enableBio(); break;
+    case 'bio-off': disableBio(); break;
+    case 'pricing': openPricing(); break;
+    case 'ics-all': openIcsExport(); break;
     case 'csv': exportCsv(); break;
     case 'import': document.getElementById('importFile').click(); break;
-    case 'wipe':
-      if (confirm('Effacer toutes les réservations (les deux calendriers) ?\nCette action est irréversible.') && confirm('Vraiment tout effacer ?')) {
-        state.reservations = []; save(); render(); toast('Données effacées');
-      }
-      break;
+    case 'wipe': wipeAll(); break;
     default: break;
   }
 });
+
+async function wipeAll() {
+  if (!confirm('Effacer toutes les réservations (les deux calendriers) ?\nCette action est irréversible.')) return;
+  if (!(await reauth('Tout effacer'))) return;
+  if (!confirm('Vraiment tout effacer ?')) return;
+  state.reservations = [];
+  save();
+  render();
+  toast('Données effacées');
+}
 
 /* ---------------- Démarrage ---------------- */
 
@@ -1954,9 +2751,21 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.
 
 // Verrouillage automatique après 1 min hors de l'appli ; sinon, au retour,
 // on rafraîchit l'affichage (« aujourd'hui » a pu changer).
+// Écran de confidentialité : dès que l'appli passe en arrière-plan, son
+// contenu est masqué (aperçu du sélecteur d'apps, regards indiscrets).
 let hiddenAt = 0;
 document.addEventListener('visibilitychange', () => {
+  document.body.classList.toggle('privacy', document.hidden);
   if (document.hidden) { hiddenAt = Date.now(); return; }
   if (vault.key && hiddenAt && Date.now() - hiddenAt >= AUTO_LOCK_MS) { lockNow(); return; }
   if (!isLocked() && !sheets.length) render();
 });
+window.addEventListener('pagehide', () => document.body.classList.add('privacy'));
+window.addEventListener('pageshow', () => document.body.classList.remove('privacy'));
+
+// Verrouillage après 5 min sans toucher l'écran (appli restée ouverte)
+let lastActivity = Date.now();
+['pointerdown', 'keydown', 'touchstart', 'wheel'].forEach((ev) => document.addEventListener(ev, () => { lastActivity = Date.now(); }, { capture: true, passive: true }));
+setInterval(() => {
+  if (vault.key && !document.hidden && Date.now() - lastActivity >= IDLE_LOCK_MS) lockNow();
+}, 15000);

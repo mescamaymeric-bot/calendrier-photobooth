@@ -31,8 +31,19 @@ développeur Apple.
 - Onglet **Réservations** (à venir / en attente / loués / passées + recherche)
   et onglet **Clients** (historique et total dépensé par client).
 - Statistiques du mois : nombre de locations, demandes en attente, chiffre d'affaires.
-- **Sauvegarde** : export/restauration d'un fichier `.json` (à garder dans
-  Fichiers / iCloud Drive) et export **CSV** pour Excel / Numbers.
+- **Prix calculé tout seul** avec la grille tarifaire (forfait 100 à 600
+  photos + déplacement selon les km, offert jusqu'à 20 km). Prix modifiable à
+  la main ; grille modifiable dans Réglages → Grille tarifaire.
+- **Ce week-end / Jour J** : les prestations de la semaine en haut du
+  calendrier, et une fiche « Jour J » par prestation (horaires, lieu et
+  itinéraire, contact, forfait, somme à encaisser sur place, notes) avec la
+  **liste du matériel à cocher**.
+- **Sauvegarde** chiffrée par mot de passe (fichier `.json` à garder dans
+  Fichiers / iCloud Drive), avec **rappel** si la dernière a plus de 14 jours.
+  La restauration peut **ajouter** les réservations du fichier (doublons
+  ignorés, rien n'est supprimé) ou tout remplacer.
+- **Tout le planning dans le calendrier de l'iPhone** en un seul fichier
+  `.ics`, et export **CSV** pour Excel / Numbers.
 - Mode sombre automatique.
 
 ## 💍 Calendrier Mariages
@@ -95,22 +106,35 @@ mot de passe stocké quelque part, pas d'espace « admin » : une adresse comme
 distribuer les fichiers de l'appli ; les réservations ne quittent jamais
 l'iPhone.
 
-**Verrouillage par code** (Réglages → Sécurité → Protéger l'appli par un code) :
-- code à 6 chiffres, codes trop simples refusés (123456, 111111, 121212…) ;
-- les données sont **chiffrées sur l'iPhone** (AES-GCM 256 bits, clé dérivée
-  du code par PBKDF2-SHA-256 avec 600 000 itérations et un sel aléatoire) ;
-  la clé n'existe qu'en mémoire, pendant que l'appli est déverrouillée ;
-- verrouillage automatique après 1 minute hors de l'appli, et bouton
-  « Verrouiller maintenant » ;
+**Verrouillage par code et Face ID** (Réglages → Sécurité) :
+- code à 6 chiffres, codes trop simples refusés (123456, 111111, 121212,
+  dates de naissance…) ;
+- les données sont **chiffrées sur l'iPhone** (AES-GCM 256 bits) avec une clé
+  aléatoire qui n'existe en clair qu'en mémoire, pendant que l'appli est
+  déverrouillée. Cette clé est enveloppée (AES-KW) par une clé dérivée du
+  code (PBKDF2-SHA-256, 600 000 itérations, sel aléatoire) ;
+- **Face ID** (iOS 18 ou plus récent) : une clé d'accès (passkey) protégée
+  par la puce sécurisée de l'iPhone fournit une seconde clé d'enveloppe
+  (extension WebAuthn PRF). Face ID ne connaît pas le code, et le code n'est
+  jamais stocké. Changer le code garde Face ID actif ;
+- verrouillage automatique après 1 minute hors de l'appli **ou 5 minutes
+  sans y toucher**, et bouton « Verrouiller maintenant » ;
+- **écran de confidentialité** : le contenu est masqué dès que l'appli passe
+  en arrière-plan (aperçu du sélecteur d'apps) ;
+- le code (ou Face ID) est **redemandé** avant d'exporter des données en
+  clair (CSV, calendrier) ou de tout effacer ;
 - anti-essais : après 5 erreurs, attente de 30 s, doublée à chaque nouvelle
   erreur (15 min au maximum) ;
-- changer ou désactiver le code demande le code actuel ;
 - **code oublié = données irrécupérables** : la seule solution est de tout
   effacer puis de restaurer une sauvegarde. Gardez donc des sauvegardes.
 
-**Sauvegardes** : quand le verrouillage est actif, les fichiers de
-sauvegarde sont chiffrés avec le même code. L'export CSV (pour Excel) reste
-en clair ; les cellules qui ressembleraient à une formule sont neutralisées.
+**Sauvegardes** : toujours chiffrées (AES-256) avec un **mot de passe de
+sauvegarde** d'au moins 10 caractères, distinct du code. Un fichier perdu ne
+peut donc pas être « deviné » en essayant tous les codes à 6 chiffres.
+L'iPhone peut proposer un mot de passe fort et le garder dans l'app Mots de
+passe. Les anciennes sauvegardes (chiffrées avec le code) restent lisibles.
+L'export CSV (pour Excel) reste en clair ; les cellules qui ressembleraient
+à une formule sont neutralisées.
 
 **Protections techniques** :
 - politique de sécurité du contenu (CSP) : seul le code de l'appli peut
@@ -121,17 +145,16 @@ en clair ; les cellules qui ressembleraient à une formule sont neutralisées.
   indexée par les moteurs de recherche et ne transmet pas son adresse aux
   liens ouverts (Plans, etc.).
 
-**Limites, à connaître** : un code à 6 chiffres protège très bien contre
-quelqu'un qui prend votre iPhone en main. En revanche, une personne qui
-mettrait la main sur un fichier de sauvegarde et disposerait de gros moyens
-de calcul pourrait finir par tester les 1 000 000 de codes possibles :
-rangez vos sauvegardes dans un endroit privé (Fichiers, iCloud). La première
-protection reste le code de verrouillage de l'iPhone. Le code source de
-l'appli est public, ce qui est normal : la sécurité repose sur votre code
-secret, pas sur le secret du programme.
+**Limites, à connaître** : le code à 6 chiffres protège contre quelqu'un qui
+prend votre iPhone en main (attente imposée après 5 erreurs). La première
+protection reste le code de verrouillage de l'iPhone lui-même. Le code source
+de l'appli est public, ce qui est normal : la sécurité repose sur vos secrets
+(code, Face ID, mot de passe de sauvegarde), pas sur le secret du programme.
+Le point le plus sensible est donc votre **compte GitHub** : quelqu'un qui y
+aurait accès pourrait modifier l'appli.
 
 **Bonnes pratiques** : activer la double authentification sur GitHub (et
-Netlify), ne jamais déposer de fichier de sauvegarde ou de jeton d'accès dans
+Netlify), protéger la branche `main` (Settings → Branches), ne jamais déposer de fichier de sauvegarde ou de jeton d'accès dans
 le dépôt, et supprimer les jetons qui ne servent plus.
 
 ## Installation sur l'iPhone
