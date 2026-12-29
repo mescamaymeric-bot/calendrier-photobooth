@@ -495,3 +495,64 @@ body.is-locked .tabbar, body.is-locked .fab { display: none; }
 .month i.zero { opacity: 0.25; }
 .month span { font-size: 11px; color: var(--muted); font-weight: 600; }
 .month.now span { color: var(--accent); font-weight: 800; }
+
+/* =========================================================
+   v4 : alertes, Jour J, grille tarifaire, Face ID, confidentialité
+   ========================================================= */
+
+/* Bandeaux d'alerte (appli non protégée, sauvegarde ancienne) */
+.alert {
+  display: flex; align-items: center; gap: 12px; width: 100%; text-align: left;
+  background: var(--accent-soft); color: var(--accent); border-radius: 16px; padding: 12px 14px; margin-bottom: 10px;
+}
+.alert svg { width: 24px; height: 24px; flex: 0 0 auto; stroke-width: 2.1; }
+.alert b { display: block; font-size: 15px; }
+.alert small { display: block; font-size: 13px; opacity: 0.85; margin-top: 1px; color: var(--text); }
+.alert.danger { background: var(--booked-soft); color: var(--booked); }
+.alert:active { transform: scale(0.985); }
+
+/* Ce week-end / Jour J */
+.section-title svg { width: 22px; height: 22px; vertical-align: -4px; margin-right: 7px; color: var(--accent); stroke-width: 2; }
+.card.jj { box-shadow: var(--shadow), inset 0 0 0 1.5px var(--accent-soft); }
+.gear-mini { font-size: 12px; font-weight: 700; color: var(--muted); margin-top: 7px; white-space: nowrap; }
+.gear-mini.ok { color: var(--free); }
+.jj-hero { text-align: center; padding: 2px 0 16px; }
+.jj-when { display: inline-flex; align-items: center; gap: 7px; font-weight: 700; font-size: 14px; color: var(--accent);
+  background: var(--accent-soft); padding: 6px 12px; border-radius: 999px; }
+.jj-when svg { width: 18px; height: 18px; stroke-width: 2.2; }
+.jj-hero h3 { font-size: 24px; margin: 12px 0 0; font-weight: 800; letter-spacing: -0.02em; }
+.jj-hero p { margin: 4px 0 8px; color: var(--muted); text-transform: capitalize; }
+.jj-due { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 2px 12px; background: var(--card);
+  border-radius: var(--radius); box-shadow: var(--shadow), inset 0 0 0 2px var(--pending); padding: 14px 16px; margin-bottom: 8px; }
+.jj-due span { font-weight: 700; color: var(--pending); }
+.jj-due b { font-size: 24px; font-weight: 800; }
+.jj-due small { grid-column: 1 / -1; color: var(--muted); font-size: 13px; }
+.jj-due.paid { box-shadow: var(--shadow), inset 0 0 0 2px var(--free); }
+.jj-due.paid span, .jj-due.paid b { color: var(--free); }
+.row.step.acc.done .tick { background: var(--accent); }
+
+/* Prix calculé avec la grille */
+.quote:empty { display: none; }
+.quote { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 16px; font-size: 14px;
+  color: var(--muted); background: var(--card-2); border-bottom: 0.5px solid var(--line); }
+.quote b { color: var(--text); }
+.quote em { font-style: normal; color: var(--free); font-weight: 700; white-space: nowrap; }
+.mini-btn { background: var(--accent); color: #fff; font-weight: 700; font-size: 13px; padding: 6px 12px; border-radius: 999px; white-space: nowrap; }
+.v-muted { margin-left: auto; color: var(--muted); }
+.btn:disabled { opacity: 0.45; }
+
+/* Sécurité */
+.security-check .row { font-size: 15px; padding: 11px 16px; }
+.security-check .k { color: var(--text); }
+.bio-btn { display: inline-flex; align-items: center; gap: 8px; margin: -4px 0 16px; padding: 9px 16px; border-radius: 999px;
+  background: var(--accent-soft); color: var(--accent); font-weight: 700; font-size: 15px; }
+.bio-btn svg { width: 22px; height: 22px; stroke-width: 2; }
+.bio-hero svg { width: 56px; height: 56px; color: var(--accent); stroke-width: 1.6; }
+.pw-form .lock-err { margin: 0 16px 10px; text-align: center; }
+.sr-only { position: absolute !important; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); border: 0; }
+
+/* Écran de confidentialité (appli en arrière-plan) */
+body.privacy::after {
+  content: ""; position: fixed; inset: 0; z-index: 1000;
+  background: var(--bg) url("icons/icon-192.png") center / 88px no-repeat;
+}

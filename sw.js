@@ -1,6 +1,6 @@
 // Service worker : permet à l'appli de fonctionner sans connexion.
 // Incrémentez VERSION à chaque mise à jour des fichiers.
-const VERSION = 'booth-planner-v6';
+const VERSION = 'booth-planner-v7';
 const FILES = [
   './',
   './index.html',
